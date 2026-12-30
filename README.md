@@ -74,6 +74,10 @@ Full docs live in the **[Wiki](https://github.com/schady4/quorum/wiki)**:
 | **[Slack Bridge](https://github.com/schady4/quorum/wiki/Slack-Bridge)** | Run a self-hosted Slack ⟷ Quorum bridge |
 | **[Publishing to npm](https://github.com/schady4/quorum/wiki/Publishing)** | Maintainer release process |
 
+**Agent skill:** [`skills/merge-decisions`](skills/merge-decisions/) packages Quorum's
+three-way merge for Claude Code and other agents that support `SKILL.md`. It runs
+on its own, with no relay or API key.
+
 Deeper references live in-repo: the wire contract in [PROTOCOL.md](PROTOCOL.md)
 and the on-disk format in [SAVE-FORMAT.md](SAVE-FORMAT.md). The wiki's source is
 versioned under [`docs/wiki/`](docs/wiki/) — edit there and run

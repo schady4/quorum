@@ -18,11 +18,11 @@
 import { join as pathJoin } from "node:path";
 import { homedir } from "node:os";
 import { RoomClient } from "../../net/client.js";
-import { FileRoomStore } from "../../session/store.js";
+import { FileRoomStore, type RoomStore, type StoredFrame } from "../../session/store.js";
 import { spawnAgent } from "../../agent/spawn.js";
 import { getProvider } from "../../providers/index.js";
 import { loadCredentials, missingRequired } from "../../config/credentials.js";
-import { SlackBridge, type SlackGateway, type RoomSeat } from "./core.js";
+import { SlackBridge, UndeliverableError, type InboundMessage, type Recovered, type RoomSeat, type SlackGateway } from "./core.js";
 import { CursorStore } from "./cursors.js";
 
 export interface BoltBridgeConfig {
@@ -68,16 +68,45 @@ interface BoltHandle {
   stop(): Promise<void>;
 }
 
-/** Start the bridge against a live Slack workspace. Resolves once Socket Mode is
- *  connected; call `stop()` (or send SIGINT/SIGTERM) to shut down gracefully. */
-export async function runSlackBridge(config: BoltBridgeConfig): Promise<BoltHandle> {
+/** Slack will never accept these, however often they are retried. */
+const UNDELIVERABLE = new Set(["msg_too_long", "no_text", "msg_blocks_too_long"]);
+
+/** Plain user text. Everything else (edits, joins, bot posts) is not relayed. */
+const TEXT_SUBTYPES = new Set([undefined, "file_share", "me_message", "thread_broadcast"]);
+const isUserText = (m: any): boolean => Boolean(m.user) && !m.bot_id && TEXT_SUBTYPES.has(m.subtype);
+
+/** Every seat shares one room log. Without this each would append its own copy
+ *  of every message. */
+class SharedRoomStore implements RoomStore {
+  private readonly ids = new Set<string>();
+  constructor(private readonly inner: RoomStore) {}
+  load(room: string): StoredFrame[] {
+    const frames = this.inner.load(room);
+    for (const f of frames) this.ids.add((f.op as { id: string }).id);
+    return frames;
+  }
+  append(room: string, frame: StoredFrame): void {
+    const { id } = frame.op as { id: string };
+    if (this.ids.has(id)) return;
+    this.inner.append(room, frame);
+    this.ids.add(id);
+  }
+}
+
+/** Start the bridge against a live Slack workspace. Resolves once both sides are
+ *  connected and caught up; rejects if the relay refuses the bridge. Call `stop()` (or send SIGINT/SIGTERM) to shut down gracefully. */
+export async function runSlackBridge(
+  config: BoltBridgeConfig,
+  // @ts-ignore optional dependency, see below
+  loadBolt: () => Promise<any> = () => import("@slack/bolt"),
+): Promise<BoltHandle> {
   // Optional peer dependency, resolved only when the bridge actually runs. Kept
-  // as a dynamic import + ts-ignore so neither `tsc` nor the core bundle require
+  // as a dynamic import (above) so neither `tsc` nor the core bundle require
   // @slack/bolt to be installed.
   let Bolt: any;
   try {
-    // @ts-ignore optional dependency — install with `npm i @slack/bolt` to run the bridge
-    Bolt = await import("@slack/bolt");
+    Bolt = await loadBolt();
+    if (!Bolt.App) Bolt = Bolt.default;
   } catch {
     throw new Error("@slack/bolt is not installed. Run `npm i @slack/bolt` on the bridge host to use `quorum bridge slack`.");
   }
@@ -94,17 +123,20 @@ export async function runSlackBridge(config: BoltBridgeConfig): Promise<BoltHand
   const cursors = new CursorStore(pathJoin(stateDir, "cursors.json"));
   // One shared durable room log — every seat reseeds the relay from it, so the
   // Quorum side self-heals after a relay restart (the "no data loss" guarantee).
-  const store = new FileRoomStore(pathJoin(stateDir, "room"));
+  const store = new SharedRoomStore(new FileRoomStore(pathJoin(stateDir, "room")));
 
   const gateway: SlackGateway = {
     async post({ text, username, quorumOp }): Promise<string> {
       const res = await web.chat.postMessage({
         channel: config.channelId,
-        text,
+        // Room text is untrusted here: unescaped, "<!channel>" would ping everyone.
+        text: quorumOp ? escapeSlack(text) : text,
         ...(username ? { username } : {}),
         ...(quorumOp
           ? { metadata: { event_type: "quorum_relay", event_payload: { quorumOp } } }
           : {}),
+      }).catch((err: any) => {
+        throw UNDELIVERABLE.has(err?.data?.error) ? new UndeliverableError(err.data.error) : err;
       });
       return String(res.ts ?? "");
     },
@@ -133,7 +165,9 @@ export async function runSlackBridge(config: BoltBridgeConfig): Promise<BoltHand
     return () => seat.close();
   };
 
+  let fail: (err: Error) => void = () => {};
   const bridge = new SlackBridge({
+    onFatal: (err) => fail(err),
     gateway,
     cursors,
     makeSeat,
@@ -143,20 +177,51 @@ export async function runSlackBridge(config: BoltBridgeConfig): Promise<BoltHand
     log: (line) => console.error(`[bridge] ${line}`),
   });
 
-  // Channel chat → the room. Ignore the bridge's own posts (bot messages) and
-  // anything outside the bridged channel; resolve the author's display name so
-  // Model B maps a stable handle.
-  app.message(async ({ message }: any) => {
-    if (message.channel !== config.channelId) return;
-    if (message.subtype || message.bot_id) return; // edits/joins/bot echoes — v1 relays plain user text only
-    const userName = await displayName(web, message.user);
-    bridge.onSlackMessage({
-      userId: message.user,
-      userName,
-      text: await resolveMentions(web, String(message.text ?? "")),
-      ts: message.ts,
-    });
+  const toInbound = async (message: any): Promise<InboundMessage> => ({
+    userId: message.user,
+    userName: await displayName(web, message.user),
+    text: unescapeSlack(await resolveMentions(web, String(message.text ?? ""))),
+    ts: message.ts,
   });
+
+  // Channel chat → the room. Name lookups take varying time, so messages are
+  // resolved one after another to keep the order people wrote them in.
+  let lookups: Promise<void> = Promise.resolve();
+  app.message(async ({ message }: any) => {
+    if (message.channel !== config.channelId || !isUserText(message)) return;
+    lookups = lookups
+      .then(async () => void bridge.onSlackMessage(await toInbound(message)))
+      .catch((err) => console.error(`[bridge] inbound failed: ${err}`));
+  });
+
+  /** Read what happened in the channel since the last run. */
+  const recover = async (): Promise<Recovered | undefined> => {
+    const oldest = cursors.resumeFrom;
+    if (oldest === null) return undefined;
+    const messages: any[] = [];
+    let cursor: string | undefined;
+    do {
+      const res = await web.conversations.history({
+        channel: config.channelId,
+        oldest,
+        inclusive: true,
+        include_all_metadata: true,
+        limit: 200,
+        ...(cursor ? { cursor } : {}),
+      });
+      messages.push(...(res.messages ?? []));
+      cursor = res.response_metadata?.next_cursor || undefined;
+    } while (cursor);
+    messages.sort((a, b) => Number(a.ts) - Number(b.ts));
+
+    const postedOps = messages
+      .filter((m) => m.bot_id && m.metadata?.event_type === "quorum_relay")
+      .map((m) => String(m.metadata.event_payload?.quorumOp ?? ""))
+      .filter(Boolean);
+    const missed: InboundMessage[] = [];
+    for (const m of messages) if (isUserText(m) && !cursors.hasSeen(m.ts)) missed.push(await toInbound(m));
+    return { postedOps, missed };
+  };
 
   // The single registered slash command — everything structured lives under it,
   // so it can never collide with Slack's `/` built-ins or another app's command.
@@ -170,13 +235,12 @@ export async function runSlackBridge(config: BoltBridgeConfig): Promise<BoltHand
     );
   });
 
-  await app.start();
-  bridge.start();
-
   let stopped = false;
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
     await bridge.shutdown();
     try {
       await app.stop();
@@ -184,10 +248,35 @@ export async function runSlackBridge(config: BoltBridgeConfig): Promise<BoltHand
       /* ignore */
     }
   };
-  for (const sig of ["SIGINT", "SIGTERM"] as const) {
-    process.once(sig, () => {
-      void stop().then(() => process.exit(0));
+  const onSignal = (): void => void stop().then(() => process.exit(0));
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  fail = (err) => {
+    console.error(`[bridge] stopped: ${err.message}`);
+    void stop().then(() => process.exit(1));
+  };
+
+  try {
+    // Listen first, then read history: live messages wait inside the bridge until
+    // start() is done, so nothing falls between the two.
+    await app.start();
+    const recovered = await recover().catch((err) => {
+      console.error(`[bridge] couldn't read Slack history, so messages sent there while the bridge was down are not relayed: ${err}`);
+      return undefined;
     });
+    await bridge.start(recovered);
+    // Slack doesn't reliably resend what it couldn't deliver while the socket was
+    // down, so every later reconnect reads history again. Repeats are dropped.
+    app.receiver?.client?.on?.("connected", () => {
+      lookups = lookups
+        .then(async () => {
+          for (const msg of (await recover())?.missed ?? []) void bridge.onSlackMessage(msg);
+        })
+        .catch((err) => console.error(`[bridge] couldn't read Slack history after a reconnect: ${err}`));
+    });
+  } catch (err) {
+    await stop();
+    throw err;
   }
   return { stop };
 }
@@ -199,7 +288,7 @@ async function displayName(web: any, userId: string): Promise<string> {
   const hit = nameCache.get(userId);
   if (hit) return hit;
   try {
-    const res = await web.users.info({ user: userId });
+    const res = await withTimeout<any>(web.users.info({ user: userId }), 10_000);
     const p = res.user?.profile ?? {};
     const name = p.display_name || p.real_name || res.user?.name || userId;
     nameCache.set(userId, name);
@@ -219,6 +308,23 @@ async function resolveMentions(web: any, text: string): Promise<string> {
     out = out.replaceAll(`<@${id}>`, `@${name}`);
   }
   return out;
+}
+
+/** Slack escapes exactly these three characters in message text. */
+function escapeSlack(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function unescapeSlack(text: string): string {
+  return text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+}
+
+/** One stuck lookup must not hold up every message behind it. */
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("timed out")), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 }
 
 function slug(s: string): string {

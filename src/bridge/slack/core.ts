@@ -13,9 +13,10 @@
 //     name. That's what `makeSeat(handle, "human")` per user gives us.
 //   • Keys never touch Slack — `/quorum key` is refused in commands.ts; seats are
 //     summoned on the bridge host with ITS credentials, never a key from Slack.
-//   • No data loss — inbound dedups by Slack `ts` (CursorStore), outbound seeds
-//     from the room's existing log so a reconnect never re-spams history, and
-//     both cursors persist atomically, so `kill -9` recovers identically.
+//   • No silent loss — both directions record exactly what was relayed
+//     (CursorStore), so a restart resumes where the last run stopped, `kill -9`
+//     included. What came from Slack is recognized by op id, never by handle, so
+//     people who share a name can't mask each other.
 
 import type { Entry } from "../../core/crdt.js";
 import { parseQuorumCommand, QUORUM_HELP } from "./commands.js";
@@ -24,6 +25,8 @@ import type { CursorStore } from "./cursors.js";
 /** The minimal room-seat surface the bridge uses — structurally satisfied by the
  *  SDK's `RoomClient`, and by the fake in tests. */
 export interface RoomSeat {
+  /** Prefix of every op id this seat writes ("clientId:counter"). */
+  readonly clientId: string;
   readonly handle: string;
   participants: string[];
   agents: string[];
@@ -36,6 +39,19 @@ export interface RoomSeat {
   entries(): Entry[];
   on(event: "update", fn: (entries: Entry[]) => void): unknown;
   on(event: "presence", fn: (participants: string[]) => void): unknown;
+  on(event: "denied", fn: (reason: string) => void): unknown;
+}
+
+/** Thrown by a gateway when Slack will never accept this message, so the bridge
+ *  skips it instead of holding up everything behind it. */
+export class UndeliverableError extends Error {}
+
+/** What Slack history says about the time the bridge was down. */
+export interface Recovered {
+  /** Room op ids already visible in the channel. */
+  postedOps: string[];
+  /** Slack messages to relay, oldest first. Ones already relayed are skipped. */
+  missed: InboundMessage[];
 }
 
 /** What the engine needs from Slack in the channel direction: `post` puts a
@@ -77,8 +93,14 @@ export interface BridgeOptions {
   seatAgent?: (spec: { handle: string; provider?: string; model?: string }) => Promise<() => void>;
   /** Announce native joins/leaves into Slack. Default true. */
   announcePresence?: boolean;
+  /** How long to wait before retrying a failed Slack post. Default 5s. */
+  retryMs?: number;
+  /** The relay refused the bridge for good, e.g. the room key changed. */
+  onFatal?: (err: Error) => void;
   log?: (line: string) => void;
 }
+
+const MAX_HANDLE_TRIES = 20;
 
 /** Default handle mapping: a filesystem-safe slug of the Slack display name. */
 export function defaultHandleFor(user: { id: string; name: string }): string {
@@ -98,20 +120,21 @@ export class SlackBridge {
   private readonly announcePresence: boolean;
   private readonly log: (line: string) => void;
 
-  private outbound!: RoomSeat;
+  private outbound: RoomSeat | null = null;
   /** One seat per active Slack user — real presence + provenance (Model B). */
   private readonly userSeats = new Map<string, RoomSeat>();
-  /** Every handle the bridge itself authors as (control seat + all user seats).
-   *  Entries by these authors ORIGINATED on the Slack side (or are the bridge's
-   *  own control echoes) and must never be relayed back into Slack. */
-  private readonly managed = new Set<string>();
-  /** Quorum op ids already posted (or seeded as history) — outbound idempotency. */
-  private readonly posted = new Set<string>();
   private readonly agentDisposers = new Map<string, () => void>();
   private lastPresence: string[] = [];
-  private seeded = false;
+  private bannerDue = true;
   private pumping = false;
   private closing = false;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Inbound messages relay strictly one after another, starting once start()
+   *  has joined the room and caught up. */
+  private inbound: Promise<void>;
+  private openInbound!: () => void;
+  /** Rejects any join still waiting when the bridge shuts down. */
+  private readonly aborts = new Set<(err: Error) => void>();
 
   constructor(private readonly opts: BridgeOptions) {
     this.gateway = opts.gateway;
@@ -121,82 +144,160 @@ export class SlackBridge {
     this.bridgeHandle = opts.bridgeHandle ?? "slack-bridge";
     this.announcePresence = opts.announcePresence ?? true;
     this.log = opts.log ?? (() => {});
+    this.inbound = new Promise((r) => (this.openInbound = r));
   }
 
-  /** Connect the control seat and start relaying. The control seat is also the
-   *  bridge's ears: it holds a full room replica and drives the Quorum→Slack
-   *  direction. */
-  start(): void {
-    this.managed.add(this.bridgeHandle);
-    this.outbound = this.makeSeat(this.bridgeHandle, "agent");
-    this.outbound.on("update", (entries: Entry[]) => this.onUpdate(entries));
-    this.outbound.on("presence", (p: string[]) => this.onPresence(p));
-    this.outbound.connect();
+  /** Join the room, catch up on anything missed while the bridge was down, then
+   *  relay live. The control seat is the bridge's ears: it holds a full room
+   *  replica and drives the Quorum→Slack direction. Rejects if the relay refuses
+   *  the bridge. */
+  async start(recovered?: Recovered): Promise<void> {
     this.log(`bridge starting: #${this.opts.channel ?? "?"} ⟷ ${this.opts.room}`);
+    if (recovered) this.cursors.markPosted(...recovered.postedOps);
+    await this.joinControl();
+    for (const msg of recovered?.missed ?? []) {
+      await this.relayIn(msg).catch((err) => this.log(`inbound failed: ${errMsg(err)}`));
+    }
+    this.openInbound();
+  }
+
+  // --- Seats ------------------------------------------------------------------
+
+  /** Seat someone, trying further handles while the wanted one is taken. The
+   *  relay allows one live client per handle and refuses the rest for good, so
+   *  without this a Slack user who shares a name with a room member would be
+   *  typing into a seat that never joined. Resolves once the seat is in. */
+  private async join(base: string, kind: "human" | "agent", onLost: (err: Error) => void): Promise<RoomSeat> {
+    for (let i = 0; i < MAX_HANDLE_TRIES; i++) {
+      if (this.closing) throw new Error("bridge is shutting down");
+      const handle = i === 0 ? base : i === 1 ? `${base}-slack` : `${base}-slack-${i}`;
+      const seat = this.makeSeat(handle, kind);
+      let joined = false;
+      const refusal = await new Promise<string | null>((resolve, reject) => {
+        const abort = (err: Error): void => {
+          seat.close();
+          reject(err);
+        };
+        this.aborts.add(abort);
+        const settle = (reason: string | null): void => {
+          this.aborts.delete(abort);
+          joined = reason === null;
+          resolve(reason);
+        };
+        // The first update is the relay's welcome.
+        seat.on("update", () => {
+          if (!joined) settle(null);
+        });
+        seat.on("denied", (reason) => {
+          if (joined) onLost(new Error(reason)); // refused on a later reconnect
+          else settle(reason);
+        });
+        this.cursors.ownSite(seat.clientId);
+        seat.connect();
+      });
+      if (refusal === null) return seat;
+      seat.close();
+      if (!/already in use/.test(refusal)) throw new Error(`relay refused @${handle}: ${refusal}`);
+      this.log(`@${handle} is taken, trying another handle`);
+    }
+    throw new Error(`no free handle for @${base}`);
+  }
+
+  private async joinControl(): Promise<void> {
+    const seat = await this.join(this.bridgeHandle, "agent", (err) => {
+      this.log(`control seat lost (${err.message}), rejoining`);
+      this.joinControl().catch((e) => {
+        if (!this.closing) this.opts.onFatal?.(asError(e));
+      });
+    });
+    this.outbound = seat;
+    // First link only: existing history is not dumped into Slack. After a
+    // restart, whatever isn't recorded as posted is what Slack missed.
+    if (!this.cursors.linked) this.cursors.link(seat.entries().map((e) => e.id));
+    seat.on("update", () => void this.pump());
+    seat.on("presence", (p) => this.onPresence(p));
+    this.lastPresence = seat.participants;
+    void this.pump();
+  }
+
+  private async seatForUser(userId: string, userName: string): Promise<RoomSeat> {
+    const existing = this.userSeats.get(userId);
+    if (existing) return existing;
+    const seat = await this.join(this.handleFor({ id: userId, name: userName }), "human", (err) => {
+      // Rejoin right away: the new seat also delivers anything this one wrote
+      // to the shared room store while it was disconnected.
+      this.log(`seat for ${userName} lost (${err.message}), rejoining`);
+      this.userSeats.delete(userId);
+      this.enqueue(async () => void (await this.seatForUser(userId, userName)));
+    });
+    this.userSeats.set(userId, seat);
+    this.log(`seated Slack user ${userName} as @${seat.handle}`);
+    return seat;
+  }
+
+  /** Handles held by the bridge itself. */
+  private ownHandles(): Set<string> {
+    const own = new Set([...this.userSeats.values()].map((s) => s.handle));
+    if (this.outbound) own.add(this.outbound.handle);
+    return own;
   }
 
   // --- Quorum → Slack ---------------------------------------------------------
 
-  private onUpdate(entries: Entry[]): void {
-    if (!this.seeded) {
-      // First view of the room = history. Seed it all as already-posted so a
-      // fresh link (or a reconnect) never dumps the backlog into Slack. New
-      // messages after this point are what we relay.
-      for (const e of entries) this.posted.add(e.id);
-      this.seeded = true;
-      void this.gateway
-        .post({ text: `🔗 bridged to Quorum room *${this.opts.room}* — messages here are shared outside Slack (other room members + any AI seats).` })
-        .catch((err) => this.log(`banner failed: ${errMsg(err)}`));
-      return;
-    }
-    void this.pump();
-  }
-
-  /** Drain unposted entries into Slack, one at a time, in order. Serialized so
-   *  overlapping update events can't double-post or reorder; an entry is marked
-   *  posted only after Slack confirms, so a failed post is retried on the next
-   *  update rather than lost. */
+  /** Post everything Slack hasn't had yet, one at a time, in order. A message is
+   *  recorded only after Slack confirms it. A failed post stops the run and is
+   *  retried on a timer, so nothing is skipped or reordered. */
   private async pump(): Promise<void> {
-    if (this.pumping || this.closing) return;
+    if (this.pumping || this.closing || !this.outbound) return;
     this.pumping = true;
     try {
-      for (;;) {
-        const next = this.nextUnposted();
-        if (!next) break;
-        if (this.managed.has(next.author)) {
-          // Slack-origin or bridge control echo — account for it, never echo back.
-          this.posted.add(next.id);
-          continue;
-        }
-        try {
-          await this.gateway.post({ text: next.value, username: next.author, quorumOp: next.id });
-        } catch (err) {
-          this.log(`post failed (will retry): ${errMsg(err)}`);
-          break; // leave it unposted; the next update re-enters the pump
-        }
-        this.posted.add(next.id);
-        this.cursors.markOutbound(next.id);
+      if (this.bannerDue) {
+        const ts = await this.gateway.post({
+          text: `🔗 bridged to Quorum room *${this.opts.room}* — messages here are shared outside Slack (other room members + any AI seats).`,
+        });
+        this.bannerDue = false;
+        this.cursors.markLinkedAt(ts);
       }
+      for (let next = this.nextUnposted(); next && !this.closing; next = this.nextUnposted()) {
+        try {
+          if (next.value.trim()) await this.gateway.post({ text: next.value, username: next.author, quorumOp: next.id });
+        } catch (err) {
+          if (!(err instanceof UndeliverableError)) throw err;
+          this.log(`Slack rejected a message from ${next.author}, skipping it: ${err.message}`);
+        }
+        this.cursors.markPosted(next.id);
+      }
+    } catch (err) {
+      this.log(`post failed (will retry): ${errMsg(err)}`);
+      this.retryLater();
     } finally {
       this.pumping = false;
     }
   }
 
+  private retryLater(): void {
+    if (this.retryTimer || this.closing) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.pump();
+    }, this.opts.retryMs ?? 5_000);
+  }
+
   /** The earliest room entry we haven't accounted for yet, in sequence order. */
   private nextUnposted(): Entry | undefined {
-    for (const e of this.outbound.entries()) if (!this.posted.has(e.id)) return e;
-    return undefined;
+    return this.outbound?.entries().find((e) => !this.cursors.hasPosted(e.id));
   }
 
   private onPresence(participants: string[]): void {
-    if (!this.announcePresence || !this.seeded) {
+    if (!this.announcePresence) {
       this.lastPresence = participants;
       return;
     }
+    const own = this.ownHandles();
     const before = new Set(this.lastPresence);
     const after = new Set(participants);
-    const joined = participants.filter((p) => !before.has(p) && !this.managed.has(p));
-    const left = this.lastPresence.filter((p) => !after.has(p) && !this.managed.has(p));
+    const joined = participants.filter((p) => !before.has(p) && !own.has(p));
+    const left = this.lastPresence.filter((p) => !after.has(p) && !own.has(p));
     this.lastPresence = participants;
     for (const p of joined) void this.gateway.post({ text: `➕ *${p}* joined the room` }).catch(() => {});
     for (const p of left) void this.gateway.post({ text: `➖ *${p}* left the room` }).catch(() => {});
@@ -205,40 +306,38 @@ export class SlackBridge {
   // --- Slack → Quorum ---------------------------------------------------------
 
   /** Relay one Slack chat message into the room, authored as that user's handle.
-   *  Idempotent: a redelivered `ts` (Slack retries, or a post-restart backfill)
-   *  is dropped. */
-  onSlackMessage(msg: InboundMessage): void {
-    if (this.closing) return;
-    if (this.cursors.hasSeen(msg.ts)) {
-      this.log(`skip duplicate ts=${msg.ts}`);
-      return;
-    }
-    const text = msg.text.trim();
-    if (!text) return;
-    const seat = this.seatForUser(msg.userId, msg.userName);
-    seat.send(text);
-    // Advance the cursor only after the op is applied locally (send() applies
-    // synchronously before it broadcasts), then persist atomically.
-    this.cursors.markInbound(msg.ts);
+   *  Messages go in the order they are handed over. Idempotent: a `ts` that was
+   *  already relayed is dropped. Resolves when the message has been handled. */
+  onSlackMessage(msg: InboundMessage): Promise<void> {
+    return this.enqueue(() => this.relayIn(msg));
   }
 
-  private seatForUser(userId: string, userName: string): RoomSeat {
-    let seat = this.userSeats.get(userId);
-    if (!seat) {
-      const handle = this.handleFor({ id: userId, name: userName });
-      seat = this.makeSeat(handle, "human");
-      this.managed.add(handle);
-      this.userSeats.set(userId, seat);
-      seat.connect();
-      this.log(`seated Slack user ${userName} as @${handle}`);
-    }
-    return seat;
+  private enqueue(job: () => Promise<void>): Promise<void> {
+    this.inbound = this.inbound.then(async () => {
+      if (this.closing) return;
+      await job().catch((err) => this.log(`inbound failed: ${errMsg(err)}`));
+    });
+    return this.inbound;
+  }
+
+  private async relayIn(msg: InboundMessage): Promise<void> {
+    const text = msg.text.trim();
+    if (!text || this.cursors.hasSeen(msg.ts)) return;
+    const seat = await this.seatForUser(msg.userId, msg.userName);
+    seat.send(text);
+    // send() writes the durable room log before it broadcasts. Recording the ts
+    // only afterwards means a crash in between repeats a message, never loses it.
+    this.cursors.markInbound(msg.ts);
   }
 
   // --- /quorum commands -------------------------------------------------------
 
   async onSlackCommand(cmd: { userId: string; text: string }, respond: CommandResponder): Promise<void> {
     const parsed = parseQuorumCommand(cmd.text);
+    const room = this.outbound;
+    if (!room && !["help", "refused", "error"].includes(parsed.kind)) {
+      return respond({ text: "⏳ The bridge is still connecting to the room. Try again shortly.", inChannel: false });
+    }
     switch (parsed.kind) {
       case "help":
         return respond({ text: QUORUM_HELP, inChannel: false });
@@ -251,16 +350,22 @@ export class SlackBridge {
         return respond({ text: this.statusText(), inChannel: true });
 
       case "fork":
-        this.outbound.fork([parsed.a, parsed.b]);
+        room!.fork([parsed.a, parsed.b]);
         return respond({ text: `🔱 forked into *${parsed.a}* and *${parsed.b}*`, inChannel: true });
 
       case "set":
-        this.outbound.setDecision(parsed.branch, parsed.key, parsed.value);
+        room!.setDecision(parsed.branch, parsed.key, parsed.value);
         return respond({ text: `✏️ set *${parsed.key}* = \`${parsed.value}\` on *${parsed.branch}*`, inChannel: true });
 
       case "merge": {
-        const r = await this.outbound.merge(parsed.a, parsed.b);
-        const note = r.conflicts ? ` (${r.conflicts} conflict${r.conflicts === 1 ? "" : "s"}${r.arbitrated ? ", AI-arbitrated" : ""})` : "";
+        let r;
+        try {
+          r = await room!.merge(parsed.a, parsed.b);
+        } catch (err) {
+          return respond({ text: `⚠️ couldn't merge: ${errMsg(err)}`, inChannel: false });
+        }
+        const how = r.arbitrated ? "AI-arbitrated" : "original values kept";
+        const note = r.conflicts ? ` (${r.conflicts} conflict${r.conflicts === 1 ? "" : "s"}, ${how})` : "";
         return respond({ text: `🔀 merged *${parsed.a}* + *${parsed.b}*${note}`, inChannel: true });
       }
 
@@ -270,6 +375,9 @@ export class SlackBridge {
             text: "⛔ This bridge host has no AI seating configured. Run `quorum setup` on the host to add provider credentials.",
             inChannel: false,
           });
+        }
+        if (this.agentDisposers.has(parsed.handle)) {
+          return respond({ text: `⚠️ @${parsed.handle} is already seated.`, inChannel: false });
         }
         try {
           const dispose = await this.opts.seatAgent({ handle: parsed.handle, provider: parsed.provider, model: parsed.model });
@@ -284,26 +392,29 @@ export class SlackBridge {
   }
 
   private statusText(): string {
-    const live = (this.lastPresence.length ? this.lastPresence : this.outbound.participants).filter((p) => !this.managed.has(p));
-    const ai = this.outbound.agents.filter((a) => !this.managed.has(a));
+    const own = this.ownHandles();
+    const live = this.lastPresence.filter((p) => !own.has(p));
+    const ai = (this.outbound?.agents ?? []).filter((a) => !own.has(a));
     const slackUsers = [...this.userSeats.values()].map((s) => s.handle);
     return [
       `*Quorum bridge* — #${this.opts.channel ?? "?"} ⟷ *${this.opts.room}*`,
       `• live in room: ${live.length ? live.join(", ") : "(none)"}`,
       `• AI seats: ${ai.length ? ai.join(", ") : "(none)"}`,
       `• Slack users bridged: ${slackUsers.length ? slackUsers.join(", ") : "(none)"}`,
-      `• cursors: slackTs=${this.cursors.slackTs} quorumOp=${this.cursors.quorumOp || "(none)"}`,
+      `• last Slack message relayed: ${this.cursors.slackTs}`,
     ].join("\n");
   }
 
   // --- Lifecycle --------------------------------------------------------------
 
-  /** Graceful shutdown — a nicety, not a crutch: cursors already persisted after
-   *  every relayed op, so a `kill -9` instead of this loses nothing. This just
-   *  tidies up: announce offline, dispose AI seats, close sockets. */
+  /** Graceful shutdown — a nicety, not a crutch: progress is persisted after
+   *  every message, so a `kill -9` recovers the same way. This just tidies up: announce offline, dispose AI seats, close sockets. */
   async shutdown(): Promise<void> {
     if (this.closing) return;
     this.closing = true;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    for (const abort of this.aborts) abort(new Error("bridge is shutting down"));
+    this.aborts.clear();
     try {
       await this.gateway.post({ text: "🔌 Quorum bridge going offline." });
     } catch {
@@ -334,6 +445,9 @@ export class SlackBridge {
   }
 }
 
+function asError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
 function errMsg(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return asError(err).message;
 }

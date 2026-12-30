@@ -1,118 +1,137 @@
-// Crash-safe bridge state — the "deterministic, not a coin flip" guarantee.
+// Crash-safe bridge state. Recovery must not depend on a graceful shutdown, so
+// everything needed to resume is written atomically (temp file + rename) after
+// each message:
 //
-// Correctness must NOT depend on a graceful shutdown; a `kill -9` has to recover
-// identically. We persist two high-water marks plus a bounded set of recently
-// processed Slack timestamps, and we write them atomically (temp file + rename)
-// so a crash mid-write can never leave a torn cursor file.
-//
-//   slackTs   — the highest Slack message `ts` already relayed INTO the room.
-//               On restart we pull Slack history since this and skip anything at
-//               or below it, so an at-least-once redelivery is a no-op.
-//   quorumOp  — the last Quorum op id already posted OUT to Slack. On restart we
-//               resume past it, so history isn't re-spammed and the
-//               post-then-crash duplicate window is closed.
-//   seenTs    — a small ring of the most recent inbound `ts` values, so
-//               near-boundary out-of-order redelivery is also deduped, not just
-//               the strict high-water case.
-//
-// This module does the persistence only; the dedup DECISIONS live in core.ts,
-// which is what keeps them unit-testable together.
+//   seenTs / floorTs — which Slack messages have been relayed INTO the room. The
+//               exact timestamps, not just the highest one: messages can be
+//               handled out of order, and a high-water mark would silently drop
+//               the older of two. Only when the list overflows do its oldest
+//               entries collapse into `floorTs`.
+//   posted    — which room messages have been accounted for on the way OUT, as
+//               the highest op counter per site. Op ids are "site:counter" and a
+//               site's messages always appear in counter order, so this stays
+//               small however long the room gets.
+//   linked    — whether this room was ever linked. The first link treats history
+//               as already posted; a restart must not, or it would skip
+//               everything said while the bridge was down.
+//   linkedTs  — when (in Slack time) the channel was linked. Nothing older is
+//               ever pulled into the room.
 
-import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-/** How many recent inbound timestamps to remember for out-of-order dedup. */
+/** How many recent inbound timestamps to remember exactly. */
 const SEEN_CAP = 512;
+/** Re-read this much Slack history before the newest relayed message, to catch
+ *  any that were still in flight when the bridge stopped. */
+const OVERLAP_SECONDS = 300;
 
-export interface CursorState {
-  slackTs: string;
-  quorumOp: string;
-  seenTs: string[];
-}
-
-const EMPTY: CursorState = { slackTs: "0", quorumOp: "", seenTs: [] };
-
-/** A durable, atomically-written cursor file for one channel⟷room link. */
 export class CursorStore {
-  private state: CursorState;
+  private seen: string[] = []; // ascending
+  private floorTs = "0";
+  private linkedTs = "";
+  private isLinked = false;
+  private readonly posted = new Map<string, number>();
 
   constructor(readonly path: string) {
-    this.state = load(path);
+    this.load();
   }
 
+  /** The newest Slack `ts` relayed into the room ("0" if none). */
   get slackTs(): string {
-    return this.state.slackTs;
+    return this.seen.at(-1) ?? this.floorTs;
   }
-  get quorumOp(): string {
-    return this.state.quorumOp;
+  get linked(): boolean {
+    return this.isLinked;
   }
 
-  /** True if this inbound Slack `ts` was already processed — at or below the
-   *  high-water mark, or in the recent-seen ring. */
+  /** Where to start reading Slack history after a restart, or null if there is
+   *  nothing to resume from. */
+  get resumeFrom(): string | null {
+    if (!this.linkedTs) return this.slackTs === "0" ? null : this.slackTs;
+    const from = asNum(this.slackTs) - OVERLAP_SECONDS;
+    return from > asNum(this.linkedTs) ? from.toFixed(6) : this.linkedTs;
+  }
+
   hasSeen(ts: string): boolean {
-    return numLE(ts, this.state.slackTs) || this.state.seenTs.includes(ts);
+    return asNum(ts) <= asNum(this.floorTs) || this.seen.includes(ts);
   }
 
-  /** Record an inbound `ts` as processed and advance the high-water mark. Cursors
-   *  advance only AFTER the op is confirmed applied to the room, then persist
-   *  atomically — so a crash between apply and persist replays harmlessly. */
+  /** Record a Slack message as relayed. Call only once the room has it. */
   markInbound(ts: string): void {
-    const seen = this.state.seenTs.concat(ts);
-    this.state = {
-      ...this.state,
-      slackTs: numGT(ts, this.state.slackTs) ? ts : this.state.slackTs,
-      seenTs: seen.length > SEEN_CAP ? seen.slice(seen.length - SEEN_CAP) : seen,
-    };
-    this.persist();
+    if (this.hasSeen(ts)) return;
+    this.seen.push(ts);
+    this.seen.sort((a, b) => asNum(a) - asNum(b));
+    if (this.seen.length > SEEN_CAP) this.floorTs = this.seen.shift()!;
+    this.save();
   }
 
-  /** Record that a Quorum op id was posted to Slack. */
-  markOutbound(opId: string): void {
-    if (opId === this.state.quorumOp) return;
-    this.state = { ...this.state, quorumOp: opId };
-    this.persist();
+  hasPosted(opId: string): boolean {
+    const [site, n] = splitId(opId);
+    return (this.posted.get(site) ?? -1) >= n;
   }
 
-  private persist(): void {
-    save(this.path, this.state);
+  /** Record room messages as accounted for on the Slack side. */
+  markPosted(...opIds: string[]): void {
+    for (const id of opIds) {
+      const [site, n] = splitId(id);
+      if ((this.posted.get(site) ?? -1) < n) this.posted.set(site, n);
+    }
+    this.save();
+  }
+
+  /** Mark a site as the bridge's own: everything it writes came from Slack, so
+   *  none of it is ever posted back, even after a restart. */
+  ownSite(site: string): void {
+    this.posted.set(site, Number.MAX_SAFE_INTEGER);
+    this.save();
+  }
+
+  /** First link: everything already in the room counts as posted. */
+  link(history: string[]): void {
+    this.isLinked = true;
+    this.markPosted(...history);
+  }
+
+  markLinkedAt(ts: string): void {
+    if (this.linkedTs || !ts) return;
+    this.linkedTs = ts;
+    this.save();
+  }
+
+  private load(): void {
+    let s: Record<string, unknown>;
+    try {
+      s = JSON.parse(readFileSync(this.path, "utf8")) ?? {};
+    } catch {
+      return; // absent or corrupt: start as a fresh link rather than wedge
+    }
+    if (typeof s.floorTs === "string") this.floorTs = s.floorTs;
+    if (typeof s.linkedTs === "string") this.linkedTs = s.linkedTs;
+    if (Array.isArray(s.seenTs)) this.seen = s.seenTs.filter((t) => typeof t === "string");
+    if (Array.isArray(s.posted)) {
+      for (const [site, n] of s.posted as Array<[string, number]>) this.posted.set(site, n);
+      this.isLinked = s.linked === true;
+    }
+  }
+
+  /** rename() is atomic, so a crash never leaves a half-written file. */
+  private save(): void {
+    mkdirSync(dirname(this.path), { recursive: true });
+    const tmp = `${this.path}.${process.pid}.tmp`;
+    const state = { linked: this.isLinked, linkedTs: this.linkedTs, floorTs: this.floorTs, seenTs: this.seen, posted: [...this.posted] };
+    writeFileSync(tmp, JSON.stringify(state), "utf8");
+    renameSync(tmp, this.path);
   }
 }
 
-/** Numeric compare of Slack ts strings ("1503435956.000247"). String compare is
- *  unsafe across integer widths, so we parse. A malformed ts sorts as 0. */
+/** Slack ts strings ("1503435956.000247") compare as numbers, not text. */
 function asNum(ts: string): number {
   const n = Number.parseFloat(ts);
   return Number.isFinite(n) ? n : 0;
 }
-function numGT(a: string, b: string): boolean {
-  return asNum(a) > asNum(b);
-}
-function numLE(a: string, b: string): boolean {
-  return asNum(a) <= asNum(b);
-}
 
-function load(path: string): CursorState {
-  try {
-    if (!existsSync(path)) return { ...EMPTY };
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<CursorState>;
-    return {
-      slackTs: typeof parsed.slackTs === "string" ? parsed.slackTs : "0",
-      quorumOp: typeof parsed.quorumOp === "string" ? parsed.quorumOp : "",
-      seenTs: Array.isArray(parsed.seenTs) ? parsed.seenTs.filter((t) => typeof t === "string") : [],
-    };
-  } catch {
-    // A corrupt cursor file must not wedge the bridge. Start clean; the worst
-    // case is one bounded re-backfill from Slack history, which dedups itself.
-    return { ...EMPTY };
-  }
-}
-
-/** Atomic write: serialize to a temp sibling, then rename over the target.
- *  rename() is atomic on POSIX, so a reader never sees a half-written file. */
-function save(path: string, state: CursorState): void {
-  const dir = dirname(path);
-  if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state), "utf8");
-  renameSync(tmp, path);
+function splitId(opId: string): [string, number] {
+  const m = /^(.+):(\d+)$/.exec(opId);
+  return m ? [m[1], Number(m[2])] : [opId, 0];
 }

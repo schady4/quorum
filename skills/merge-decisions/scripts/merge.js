@@ -8,7 +8,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
-const USAGE = "usage: merge.mjs <base.json> <a.json> <b.json> [--resolutions <file>] [--out <file>]";
+const USAGE = "usage: merge.js <base.json> <a.json> <b.json> [--resolutions <file>] [--out <file>]";
 
 class InputError extends Error {}
 

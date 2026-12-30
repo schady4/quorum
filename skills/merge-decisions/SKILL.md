@@ -41,7 +41,7 @@ then becomes a conflict, and nothing can be detected as removed.
 ## 2. Run the merge
 
 ```bash
-node scripts/merge.mjs base.json a.json b.json --out merged.json
+node scripts/merge.js base.json a.json b.json --out merged.json
 ```
 
 | Exit code | Meaning |
@@ -71,7 +71,7 @@ Write `resolutions.json` with a reason for every conflict:
 Then run it again:
 
 ```bash
-node scripts/merge.mjs base.json a.json b.json --resolutions resolutions.json --out merged.json
+node scripts/merge.js base.json a.json b.json --resolutions resolutions.json --out merged.json
 ```
 
 The script rejects missing reasons, unsettled conflicts, and resolutions for

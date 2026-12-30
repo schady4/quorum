@@ -78,6 +78,8 @@ class Surface implements CrdtSurface {
   private nodes = new Map<OpId, Node>();
   /** parent id -> child ids, kept sorted by id descending (higher id first). */
   private children = new Map<OpId, OpId[]>();
+  /** Parents that are referred to but not here: trimmed away, or still to come. */
+  private missing = new Set<OpId>();
 
   apply(op: Op): void {
     if (op.type === "insert") this.integrateInsert(op);
@@ -94,6 +96,8 @@ class Surface implements CrdtSurface {
       deleted: false,
       ts: op.ts,
     });
+    this.missing.delete(op.id);
+    if (op.after !== ROOT && !this.nodes.has(op.after)) this.missing.add(op.after);
 
     // Register under its parent, holding the sibling list in a fixed total
     // order (descending id) so every replica lays concurrent inserts out the
@@ -110,19 +114,38 @@ class Surface implements CrdtSurface {
     if (n) n.deleted = true;
   }
 
-  /** Preorder walk of the causal tree — the canonical sequence order. */
+  /** Where the walk starts. Normally just ROOT. A trimmed history also has
+   *  messages whose parent was dropped; without a start of their own they, and
+   *  everything written after them, would never be reached. Oldest part first,
+   *  by its earliest message, so every replica holding the same ops agrees. */
+  private roots(): OpId[] {
+    if (!this.missing.size) return [ROOT];
+    const started = (parent: OpId): number =>
+      (this.children.get(parent) ?? []).reduce((min, id) => Math.min(min, this.nodes.get(id)!.ts ?? 0), Infinity);
+    return [ROOT, ...[...this.missing].sort()]
+      .map((id) => ({ id, at: started(id) }))
+      .sort((a, b) => (a.at === b.at ? 0 : a.at - b.at)) // stable: ROOT, then id order
+      .map((r) => r.id);
+  }
+
+  /** Preorder walk of the causal tree — the canonical sequence order. Uses its
+   *  own stack: a chat is one long chain, so recursing would go as deep as the
+   *  history is long and overflow. */
   private walk(): Node[] {
     const out: Node[] = [];
-    const visit = (parent: OpId): void => {
+    const stack: OpId[] = [];
+    const pushKids = (parent: OpId): void => {
       const kids = this.children.get(parent);
-      if (!kids) return;
-      for (const id of kids) {
-        const n = this.nodes.get(id)!;
-        out.push(n);
-        visit(id);
-      }
+      if (kids) for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
     };
-    visit(ROOT);
+    for (const root of this.roots()) {
+      pushKids(root);
+      while (stack.length) {
+        const n = this.nodes.get(stack.pop()!)!;
+        out.push(n);
+        pushKids(n.id);
+      }
+    }
     return out;
   }
 

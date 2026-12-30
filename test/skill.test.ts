@@ -36,7 +36,7 @@ function eq(actual: unknown, expected: unknown): void {
 const sorted = (o: object) => Object.entries(o).sort(([x], [y]) => (x < y ? -1 : 1));
 
 function runFiles(...args: string[]) {
-  const r = spawnSync(process.execPath, [join(skill, "scripts/merge.mjs"), ...args], { encoding: "utf8" });
+  const r = spawnSync(process.execPath, [join(skill, "scripts/merge.js"), ...args], { encoding: "utf8" });
   return { code: r.status, err: r.stderr, report: r.stdout ? JSON.parse(r.stdout) : null };
 }
 

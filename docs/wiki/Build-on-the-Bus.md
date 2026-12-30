@@ -52,6 +52,16 @@ a laptop in the same room derive the same keys and decrypt each other. A guard
 test walks this entry's import graph on every run and fails if a Node-only module
 ever creeps back in.
 
+Two things keep a long history from freezing a phone:
+
+- Set `client.progressive = true` before `connect()`. The first `update` carries
+  the newest messages, from the local store if there is one, and later updates
+  reach further back. `client.historyPending` is true until it's all there. Leave
+  it off for bots, which need the whole room.
+- Deriving a room key takes seconds in pure JS. Save `exportRoomKey(secret)` in
+  the OS keychain and pass it to `importRoomKey(secret, saved)` on the next
+  launch, before creating the client.
+
 > The mobile app ([quorum-app](https://github.com/schady4/quorum-app)) is built on
 > this exact entry.
 

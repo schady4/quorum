@@ -7,12 +7,17 @@
 import { Emitter } from "./emitter.js";
 import { makeSocket } from "./ws-impl.js";
 import { OPEN, type Socket } from "./socket.js";
-import { createSurface, type CrdtSurface, type Entry, type InsertOp, type Op } from "../core/crdt.js";
+import { createSurface, ROOT, type CrdtSurface, type Entry, type InsertOp, type Op } from "../core/crdt.js";
 import { Ledger, type LedgerOp, type MergeResolver } from "../core/ledger.js";
 import type { BeliefState } from "../core/dag.js";
 import { decode, encode, type CheckpointOp, type ClientMsg } from "./protocol.js";
 import { roomCrypto, type RoomCrypto } from "./crypto.js";
 import type { RoomStore, StoredKind } from "../session/store.js";
+
+/** Progressive history: how many messages to open before the first update, and
+ *  how long each background slice may hold the thread. */
+const RECENT = 60;
+const SLICE_MS = 8;
 
 const NO_IDS: ReadonlySet<string> = new Set();
 
@@ -67,6 +72,23 @@ export class RoomClient extends Emitter<RoomClientEvents> {
   store?: RoomStore;
   private persistedIds = new Set<string>();
   private storeLoaded = false;
+
+  /** For screens. Updates then carry the newest messages first and grow
+   *  backwards as older ones are decrypted in short slices, so a long history
+   *  never freezes the display; and stored history shows on connect() without
+   *  waiting for the relay. Each update is an unbroken run up to the newest
+   *  message. Leave it off for seats and bots, which act on what an update
+   *  contains and need all of it. Set before connect(). */
+  progressive = false;
+  /** Entries still sealed, oldest first. */
+  private backlog: Entry[] = [];
+  private backfillTimer: ReturnType<typeof setTimeout> | null = null;
+  private shown = 0;
+  private openedSince = 0;
+  /** True while a progressive client is still working back through its history. */
+  get historyPending(): boolean {
+    return this.backlog.length > 0;
+  }
   /** Device push token, re-registered with the relay on each connect. */
   private pushToken?: string;
   /** Mute state for this room, re-asserted with the relay on each connect. */
@@ -116,6 +138,54 @@ export class RoomClient extends Emitter<RoomClientEvents> {
     });
   }
 
+  private emitUpdate(): void {
+    if (!this.progressive) {
+      this.emit("update", this.viewEntries());
+      return;
+    }
+    const all = this.surface.entries();
+    let start = all.length;
+    for (let fresh = 0; start > 0; start--) {
+      const e = all[start - 1];
+      if (this.plain.has(e.id)) continue;
+      if (fresh++ === RECENT) break;
+      this.unseal(e);
+    }
+    this.backlog = all.slice(0, start);
+    this.shown = all.length - start;
+    this.openedSince = 0;
+    this.scheduleBackfill();
+    this.emit("update", all.slice(start).map((e) => ({ ...e, value: this.plain.get(e.id)! })));
+  }
+
+  /** Decrypt into the cache. A message that won't open is blanked, as an
+   *  unsealed one is: in a timer, throwing would take the whole app down. */
+  private unseal(e: Entry): void {
+    if (this.plain.has(e.id)) return;
+    let v = "";
+    try {
+      v = this.crypto.dec(e.value);
+    } catch {
+      /* forged, corrupt, or sealed with another key */
+    }
+    this.plain.set(e.id, v);
+  }
+
+  private scheduleBackfill(): void {
+    if (this.backfillTimer || !this.backlog.length) return;
+    this.backfillTimer = setTimeout(() => {
+      this.backfillTimer = null;
+      const stop = Date.now() + SLICE_MS;
+      while (this.backlog.length && Date.now() < stop) {
+        this.unseal(this.backlog.pop()!);
+        this.openedSince++;
+      }
+      // Redrawing costs more the more is shown, so wait until it has doubled.
+      if (!this.backlog.length || this.openedSince >= this.shown) this.emitUpdate();
+      else this.scheduleBackfill();
+    }, 0);
+  }
+
   /** Seal a ledger op's content for the wire (edit value, merge resolved). */
   private encLedger(op: LedgerOp): LedgerOp {
     if (op.type === "edit") return { ...op, value: this.crypto.enc(op.value) };
@@ -142,6 +212,7 @@ export class RoomClient extends Emitter<RoomClientEvents> {
     if (!this.storeLoaded) {
       this.storeLoaded = true;
       this.loadFromStore();
+      if (this.progressive && this.surface.tail() !== ROOT) this.emitUpdate();
     }
     this.open();
   }
@@ -217,12 +288,12 @@ export class RoomClient extends Emitter<RoomClientEvents> {
         this.sendPushRegistration(); // (re)assert our push token now that we're joined
         this.sendMute(); // (re)assert our mute state for this room
         this.emit("presence", this.participants);
-        this.emit("update", this.viewEntries());
+        this.emitUpdate();
         this.emit("ledger", this.ledger);
       } else if (msg.t === "op") {
         this.surface.apply(msg.op);
         this.persist("op", msg.op);
-        this.emit("update", this.viewEntries());
+        this.emitUpdate();
       } else if (msg.t === "ledger") {
         this.applyLedgerLocal(this.decLedger(msg.op));
         this.persist("ledger", msg.op);
@@ -327,7 +398,7 @@ export class RoomClient extends Emitter<RoomClientEvents> {
     };
     this.surface.apply(op);
     this.persist("op", op);
-    this.emit("update", this.viewEntries());
+    this.emitUpdate();
     if (this.live) this.ws!.send(encode({ t: "op", op }));
   }
 
@@ -372,7 +443,7 @@ export class RoomClient extends Emitter<RoomClientEvents> {
       this.persist("op", sealed);
       if (this.live) this.ws!.send(encode({ t: "op", op: sealed }));
     }
-    if (frames.ops?.length) this.emit("update", this.viewEntries());
+    if (frames.ops?.length) this.emitUpdate();
     for (const op of frames.ledgerOps ?? []) {
       this.applyLedgerLocal(op); // the local Ledger holds plaintext
       const wire = this.encLedger(op);
@@ -490,6 +561,8 @@ export class RoomClient extends Emitter<RoomClientEvents> {
    *  Sets the `closing` flag so the drop that follows does not trigger a retry. */
   close(): void {
     this.closing = true;
+    if (this.backfillTimer) clearTimeout(this.backfillTimer);
+    this.backfillTimer = null;
     this.stopHeartbeat();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

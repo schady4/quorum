@@ -16,8 +16,8 @@ Copy this folder to where your agent looks for skills. For Claude Code, that is
 ## Try the script
 
 ```bash
-node scripts/merge.mjs examples/base.json examples/a.json examples/b.json
-node scripts/merge.mjs examples/base.json examples/a.json examples/b.json \
+node scripts/merge.js examples/base.json examples/a.json examples/b.json
+node scripts/merge.js examples/base.json examples/a.json examples/b.json \
   --resolutions examples/resolutions.json
 ```
 

@@ -1,8 +1,11 @@
-# Slack Bridge (design)
+# Slack Bridge
 
-> Status: **design / RFC.** Not implemented yet. The committed approach is a
-> **self-hosted, single-workspace** bridge — the lowest policy surface and the one
-> that fits Quorum's self-hosted ethos.
+> Status: **v1 shipped** (`quorum bridge slack`). Text both ways, per-user
+> identity, the `/quorum` command set, and the crash-safe continuity model
+> below are implemented; the v2 items (edits/reactions/attachments/threads) are
+> still ahead. The committed approach is a **self-hosted, single-workspace**
+> bridge — the lowest policy surface and the one that fits Quorum's self-hosted
+> ethos. See "[Run the bridge (v1)](#run-the-bridge-v1)" to stand one up.
 
 A Slack bridge is a **third kind of seat on the bus** (after the terminal and the
 mobile app): a persisting `RoomClient` that relays **one Slack channel ⟷ one
@@ -28,10 +31,14 @@ here exists to keep that relay from eroding what makes Quorum *Quorum*.
 **Per-user mapping (Model B):** each Slack user maps to a stable Quorum handle,
 and the bridge posts each message **authored as that handle** (one `RoomClient`
 per active Slack user, which also gives real presence). The AI seat then receives
-real `{ author, content }` provenance and can address people by name. Outbound,
-the bridge rewrites an AI's `@alice` into Slack's real `<@U…>` mention so the
-right person is pinged. (Handles are shared-key labels, not cryptographic
-identities — trusted because the *bridge* is trusted.)
+real `{ author, content }` provenance and can address people by name. (Handles are shared-key labels, not cryptographic
+identities — trusted because the *bridge* is trusted.) Turning an AI's `@alice`
+into a real Slack mention is planned for v2.
+
+A handle can be held by only one live client. If the name is taken, by a room
+member or by another Slack user, the Slack user is seated as `<name>-slack`. The
+bridge recognizes its own messages by op id, not by handle, so a shared name never
+hides anyone's messages.
 
 ## Command model — reaching Quorum without fighting Slack's `/`
 
@@ -66,31 +73,43 @@ CRDT replica. Close the seams:
 - **The bridge is a persisting, auto-reconnecting seat** (`RoomStore` + reconnect)
   — on reconnect it replays missed ops from the relay's log; the Quorum side
   self-heals.
-- **Two high-water-mark cursors**, persisted to disk: `slackTs` (last Slack `ts`
-  relayed in) and `quorumOp` (last op relayed out). On restart: pull
-  `conversations.history` since `slackTs`; replay ops since `quorumOp`.
-- **Backfill on link** (optional): post the last _N_ Quorum messages into Slack for
-  context — never the whole log.
+- **Progress is saved in both directions**: the exact Slack messages relayed in,
+  and the room messages posted out. On restart the bridge reads
+  `conversations.history` for what Slack users said meanwhile, and posts what the
+  room said meanwhile. It reads the history again whenever the Slack connection
+  comes back.
+- **The first link posts no history.** Slack gets a banner, not the room's backlog,
+  and nothing written in Slack before the link is pulled into the room.
 - **Presence both ways** so nobody addresses a ghost: Model B surfaces Slack users
   in the roster; the bridge posts native joins/leaves + a `🔗 bridged to #general`
   banner into Slack.
 
 ## Durability — deterministic, not a coin flip
 
-Correctness must **not depend on a graceful shutdown**; a `kill -9` recovers
-identically. Idempotency both ways:
+Correctness must **not depend on a graceful shutdown**; a `kill -9` recovers the
+same way.
 
-- **Inbound (Slack → Quorum):** derive the op id **deterministically from the
-  Slack message `ts`**. Re-relaying yields the same id; the relay dedupes by id →
-  re-delivery is a no-op. At-least-once + idempotent ⇒ effectively **exactly-once**.
-- **Outbound (Quorum → Slack):** stamp each Slack post's `metadata` with its
-  `quorumOp` id. On restart, scan recent history for the highest `quorumOp` already
-  posted and resume past it → closes the post-then-crash duplicate window.
-- **Cursors advance only after confirmation** and persist atomically.
+- **Inbound (Slack → Quorum):** each relayed `ts` is recorded, and a repeat is
+  dropped. It is the exact set, not a high-water mark, so a message handled late
+  isn't mistaken for an old one.
+- **Outbound (Quorum → Slack):** a message is recorded only after Slack confirms
+  it, and a failed post is retried in order. Each post's `metadata` carries its
+  `quorumOp` id. On restart the bridge reads those back, which covers a crash
+  between posting and recording.
+- **State is written atomically**, after every message.
 
-**Graceful exit** (SIGINT/SIGTERM) then flushes in-flight relays, persists cursors,
-posts `🔌 bridge offline` to both sides, and closes sockets — a nicety, not a
-crutch, since an ungraceful exit loses nothing either.
+**Known limits:**
+
+- A crash in the instant between writing a Slack message to the room and recording
+  it repeats that one message.
+- Thread replies are relayed live, but ones written while the bridge is down are
+  not recovered, because `conversations.history` leaves them out.
+- If the relay runs with `--retain`, room messages it discarded before the bridge
+  came back can't be recovered.
+- A message Slack will never accept (too long, for example) is logged and skipped.
+
+**Graceful exit** (SIGINT/SIGTERM) posts `🔌 Quorum bridge going offline.` to Slack
+and closes the sockets. It is a nicety, not a crutch.
 
 ## Slack policy & compliance (self-hosted, single-workspace)
 
@@ -106,7 +125,7 @@ listing** — a trusted admin is opting their own org in. You still comply with 
 API TOS; the requirements are mostly hygiene:
 
 - **Minimal OAuth scopes, each justified** — likely `commands` (the `/quorum`
-  command), `channels:history` + `channels:read`, `chat:write`, `users:read`
+  command), `channels:history` + `channels:read`, `chat:write` + `chat:write.customize`, `users:read`
   (identity mapping), and `connections:write` for Socket Mode; add `files:*` /
   `reactions:*` only when v2 needs them. Nothing extra.
 - **Security basics** — verify the Slack **signing secret** on inbound, store the
@@ -139,17 +158,76 @@ questionnaire, published privacy policy, OAuth justification, and hard scrutiny 
 the egress + AI). Approvable with strong consent UX + a real privacy policy +
 no-train guarantees, but it's a deliberate later compliance project, not v1.
 
+## Run the bridge (v1)
+
+The bridge runs on a **trusted host you control** — the machine that holds the
+room key and the AI provider credentials. Nothing secret is ever sent to Slack.
+
+**1. Create a single-workspace Slack app** (no Marketplace review). In your
+workspace, create a custom app, enable **Socket Mode**, and add a slash command
+`/quorum`. Grant only the scopes v1 needs:
+
+```
+commands            # the /quorum slash command
+channels:history    # read the bridged channel
+channels:read       # resolve the channel
+chat:write          # post relayed messages
+chat:write.customize  # show the room author's name on each relayed message
+users:read          # map Slack users → stable Quorum handles (Model B)
+```
+
+Under **Event Subscriptions**, subscribe the bot to `message.channels`. For a
+private channel, use `groups:history`, `groups:read` and `message.groups` instead.
+
+Install it to the workspace, then collect the **Bot token** (`xoxb-…`) and an
+**App-level token** with `connections:write` (`xapp-…`), and invite the bot to
+the channel you want to bridge.
+
+**2. Install the optional bridge dependency** on the host (it's an *optional peer
+dependency*, so it never bloats the SDK or the app bundle):
+
+```bash
+npm i @slack/bolt
+```
+
+**3. Point it at a room and run it.** The room key stays on this host:
+
+```bash
+export SLACK_BOT_TOKEN=xoxb-…
+export SLACK_APP_TOKEN=xapp-…
+export SLACK_CHANNEL=C0123456789        # the channel id to bridge
+export QUORUM_ROOM=lobby
+export QUORUM_RELAY=wss://your-relay.example        # default ws://localhost:8787
+export QUORUM_KEY=your-room-key                     # omit for an open room
+quorum bridge slack
+```
+
+Optional: `SLACK_CHANNEL_NAME` (nicer banners), `QUORUM_BRIDGE_STATE` (where
+cursors + the durable room log live; default `~/.quorum/bridge/<room>-<channel>`),
+and `QUORUM_AGENT_PROVIDER` / `QUORUM_AGENT_MODEL` (defaults for `/quorum agent`).
+AI seats summoned from Slack run on **this host** using its own `quorum setup`
+credentials — Slack users never see or supply a key.
+
+**Using it from Slack:** talk to AIs as plain chat (`@claude summarize this`);
+run structured actions under the one command (`/quorum agent claude`,
+`/quorum fork A B`, `/quorum status`, …). `/quorum key …` is refused by design.
+
 ## Fidelity roadmap
 
-- **v1** — text both ways, per-user identity, `/quorum` commands, the full
+- **v1 — shipped.** Text both ways, per-user identity, `/quorum` commands, and the
   continuity + durability model above. Correct before rich.
 - **v2** — map Quorum control messages ↔ Slack **edits/deletes/reactions** (so the
-  AI never acts on stale text), **blob attachments** ↔ `files.upload`, replies ↔
+  AI never acts on stale text), `@handle` → real Slack mentions, **blob attachments** ↔ `files.upload`, replies ↔
   Slack threads.
 
 ## Packaging
 
-Ship as a **separate package** (`@schady4/quorum-slack` / a `quorum bridge slack`
-entry) so `@slack/bolt` stays out of the core bundle. The bridge depends only on
-the SDK's public surface (`RoomClient`, room crypto, control codecs) — a reference
-consumer of "build on the bus," nothing privileged.
+v1 ships **in-tree** under `quorum bridge slack`, but `@slack/bolt` is declared an
+**optional peer dependency** and loaded via a dynamic import, so it stays out of
+the core SDK and the mobile-app bundle exactly as if it were a separate package —
+only the bridge host ever installs it. The engine (`src/bridge/slack/core.ts`)
+depends only on the SDK's public surface (`RoomClient`, room crypto, control
+codecs) and takes an injected Slack gateway, so it's a reference consumer of
+"build on the bus," fully unit-tested with fakes, nothing privileged. Splitting it
+into its own `@schady4/quorum-slack` package later is a mechanical move if the
+dependency ever needs to version independently.

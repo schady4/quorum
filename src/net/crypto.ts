@@ -78,7 +78,7 @@ export const OPEN_ROOM: RoomCrypto = {
 // instant. A wrong guess is still a cache miss and still pays full cost, so
 // this doesn't weaken the KDF's brute-force resistance. Bounded + LRU-ish so a
 // long-running process doesn't grow this unboundedly.
-const MASTER_CACHE_MAX = 32;
+const MASTER_CACHE_MAX = 256;
 const masterCache = new Map<string, Uint8Array>();
 
 function master(secret: string): Uint8Array {
@@ -91,13 +91,39 @@ function master(secret: string): Uint8Array {
   // scrypt first so a human-chosen key still costs work to attack; HKDF then
   // splits the master into independent subkeys.
   const m = backend.scrypt(utf8(secret), MASTER_SALT, 32);
-  if (masterCache.size >= MASTER_CACHE_MAX) {
+  remember(secret, m);
+  return m;
+}
+function remember(secret: string, m: Uint8Array): void {
+  if (!masterCache.has(secret) && masterCache.size >= MASTER_CACHE_MAX) {
     const oldest = masterCache.keys().next().value;
     if (oldest !== undefined) masterCache.delete(oldest);
   }
   masterCache.set(secret, m);
-  return m;
 }
+
+/** The slow part of a room secret's derivation, as text. A phone has no native
+ *  scrypt, so this takes seconds there; save it and hand it to importRoomKey on
+ *  the next launch. It opens the room just like the secret does: keep it in the
+ *  OS keychain, nowhere else. */
+export function exportRoomKey(secret: string): string {
+  return b64(master(secret));
+}
+
+/** Load a value saved by exportRoomKey, so this secret never needs deriving.
+ *  Returns false, changing nothing, if the value isn't a whole key. */
+export function importRoomKey(secret: string, saved: string): boolean {
+  let m: Uint8Array;
+  try {
+    m = unb64(saved);
+  } catch {
+    return false;
+  }
+  if (m.length !== 32) return false;
+  remember(secret, m);
+  return true;
+}
+
 function sub(m: Uint8Array, info: string): Uint8Array {
   return backend.hkdf(m, MASTER_SALT, utf8(info), 32);
 }

@@ -14,7 +14,7 @@ export { RoomClient } from "./net/client.js";
 export type { RoomClientEvents } from "./net/client.js";
 
 // --- Auth + end-to-end encryption (one shared secret) ------------------------
-export { roomCrypto, deriveAuthToken, authMatches, OPEN_ROOM } from "./net/crypto.js";
+export { roomCrypto, deriveAuthToken, exportRoomKey, importRoomKey, authMatches, OPEN_ROOM } from "./net/crypto.js";
 export type { RoomCrypto } from "./net/crypto.js";
 
 // --- The blob channel: large attachments, sealed, over the relay's store -----

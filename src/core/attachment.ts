@@ -17,7 +17,20 @@ export interface Attachment {
   /** Where to fetch the sealed file from the relay. */
   blobId?: string;
   durationMs?: number;
+  /** One of the built-in stickers. Apps that have it draw their own copy; others
+   *  show the file, which is the same picture. */
+  sticker?: Sticker;
 }
+
+/** The built-in stickers: one for each quick reaction, in the same order, then the odd ones. */
+export const STICKERS = [
+  "thumbsup", "heart", "laugh", "party", "thanks", "fire", "eyes", "done",
+  "gnome", "bigfoot", "nessie", "mothman", "jackalope", "chupacabra", "ufo", "raccoon", "slug",
+  "sandwich", "grilledcheese", "coffee", "computer", "floppy", "modem", "vhs", "boombox", "car",
+  "terrier", "mopdog", "alleycat", "hisscat", "fishcat",
+] as const;
+export type Sticker = (typeof STICKERS)[number];
+export const isSticker = (v: unknown): v is Sticker => (STICKERS as readonly unknown[]).includes(v);
 
 /** Files up to this size ride inside the message. */
 export const INLINE_LIMIT = 256 * 1024;
@@ -49,6 +62,7 @@ export function parseAttachment(value: string): Attachment | undefined {
     size: typeof a.size === "number" && Number.isFinite(a.size) && a.size >= 0 ? a.size : 0,
     ...(uri ? { uri } : { blobId }),
     ...(typeof a.durationMs === "number" && Number.isFinite(a.durationMs) ? { durationMs: a.durationMs } : {}),
+    ...(isSticker(a.sticker) ? { sticker: a.sticker } : {}),
   };
 }
 
@@ -59,6 +73,7 @@ export function prettyBytes(n: number): string {
 }
 
 export function attachmentLabel(a: Attachment): string {
+  if (a.sticker) return `sticker · ${a.sticker}`;
   const what = a.kind === "audio" ? "🎤 voice note" : a.kind === "image" ? (a.mime === "image/gif" ? "🎞 GIF" : "📷 photo") : "📎 file";
   return `${what} · ${a.name}${a.size ? ` · ${prettyBytes(a.size)}` : ""}`;
 }

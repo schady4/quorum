@@ -37,6 +37,21 @@ export interface Hello {
   /** Whether this seat is a human or an AI participant. Drives "last human out"
    *  detection — the torch is held by humans. Defaults to human when omitted. */
   kind?: "human" | "agent";
+  /** A public key this client can prove it holds (see net/identity.ts). A relay
+   *  that supports it answers with `challenge`; an older one ignores it. */
+  person?: string;
+}
+
+/** server -> client: sign this to finish joining as the `person` you named. */
+export interface Challenge {
+  t: "challenge";
+  nonce: string;
+}
+
+/** client -> server: the signature. */
+export interface Prove {
+  t: "prove";
+  sig: string;
 }
 
 /** server -> client: the join was refused (e.g. wrong or missing room key).
@@ -57,6 +72,9 @@ export interface Welcome {
   ops: Op[];
   ledgerOps: LedgerOp[];
   checkpointOps: CheckpointOp[];
+  /** Handle -> proven person id, for those here who have one. A relay that sends
+   *  this checks ids; with one that doesn't, ignore `who` on ops. */
+  ids?: Record<string, string>;
 }
 
 /** either direction: one CRDT (chat surface) op to integrate. */
@@ -83,6 +101,8 @@ export interface Presence {
   participants: string[];
   /** The subset of `participants` that are AI seats. */
   agents: string[];
+  /** Handle -> proven person id. */
+  ids?: Record<string, string>;
 }
 
 /** either direction: an EPHEMERAL signal — typing state, read receipts, and the
@@ -117,8 +137,8 @@ export interface SetMute {
   muted: boolean;
 }
 
-export type ClientMsg = Hello | OpFrame | LedgerFrame | CheckpointFrame | Signal | RegisterPush | SetMute;
-export type ServerMsg = Welcome | OpFrame | LedgerFrame | CheckpointFrame | Presence | Denied | Signal;
+export type ClientMsg = Hello | Prove | OpFrame | LedgerFrame | CheckpointFrame | Signal | RegisterPush | SetMute;
+export type ServerMsg = Welcome | Challenge | OpFrame | LedgerFrame | CheckpointFrame | Presence | Denied | Signal;
 
 export function encode(msg: ClientMsg | ServerMsg): string {
   return JSON.stringify(msg);

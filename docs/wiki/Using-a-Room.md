@@ -21,11 +21,19 @@ you haven't set, it tells you instead of failing silently; `/key` saves one righ
 there (masked as you type) to the same store `quorum setup` writes to. Both stay
 local — neither is ever sent to the room.
 
+## Who's here
+
+`/who` lists everyone in the room with their person ID. The ID belongs to the person, not the
+name: it stays the same when they rename themselves or come back later, and nobody else can
+use it. It's different in every room. Yours is kept in `~/.quorum/identities.json`. People on
+older versions have none.
+
 ## Pictures, GIFs and files
 
 | Type | What happens |
 |---|---|
 | `/send ~/Desktop/cat.gif` | Sends a picture, GIF or any file to everyone in the room (up to 25 MB) |
+| `/sticker fire` | Sends a sticker. `/sticker` alone lists all 31, from `thumbsup` to `bigfoot` and `modem` |
 | `/open` or `/open 2` | Opens the newest picture, or the one marked `[2]` |
 | `/images off` | Stops drawing pictures in the window |
 

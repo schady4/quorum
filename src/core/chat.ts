@@ -14,6 +14,8 @@ export interface ChatLine {
   ts?: number;
   /** Who really sent it, when it wasn't `author`. */
   via?: string;
+  /** Their proven person id: the same person under any name. */
+  who?: string;
   /** What this message was a reply to. */
   replyTo?: { author: string; text: string };
   /** Only for people's windows (see `forPeople`): a file, and what others reacted with. */
@@ -51,6 +53,7 @@ export function readChat(entries: Entry[], opts: { forPeople?: boolean } = {}): 
   // someone else's name counts only if the message did too, the same way.
   const mayChange = (change: Entry, target: string): boolean => {
     const m = byId.get(target);
+    if (m?.who) return m.who === change.who;
     return m !== undefined && m.author === change.author && (!change.via || change.via === m.via);
   };
   const edits = new Map<string, string>();
@@ -76,25 +79,26 @@ export function readChat(entries: Entry[], opts: { forPeople?: boolean } = {}): 
       text: attachment ? attachmentLabel(attachment) : edits.get(e.id) ?? (isReply ? (reply.text as string) : e.value),
       ...(e.ts === undefined ? {} : { ts: e.ts }),
       ...(e.via ? { via: e.via } : {}),
+      ...(e.who ? { who: e.who } : {}),
       ...(attachment ? { attachment } : {}),
       ...(opts.forPeople && edits.has(e.id) ? { edited: true } : {}),
       ...(quoted ? { replyTo: { author: quoted.author, text: quoted.text.length > 160 ? `${quoted.text.slice(0, 160)}…` : quoted.text } } : {}),
     });
   }
   if (opts.forPeople) {
-    const byTarget = new Map<string, Map<string, Set<string>>>();
+    const byTarget = new Map<string, Map<string, Map<string, string>>>();
     for (const e of entries) {
       const r = envelope(e.value, "react");
       if (!r || typeof r.target !== "string" || typeof r.emoji !== "string" || r.emoji.length > 16) continue;
-      const emojis = byTarget.get(r.target) ?? new Map<string, Set<string>>();
-      const by = emojis.get(r.emoji) ?? new Set<string>();
-      if (r.remove) by.delete(e.author);
-      else by.add(e.author);
+      const emojis = byTarget.get(r.target) ?? new Map<string, Map<string, string>>();
+      const by = emojis.get(r.emoji) ?? new Map<string, string>(); // person -> the name they used
+      if (r.remove) by.delete(e.who ?? e.author);
+      else by.set(e.who ?? e.author, e.author);
       byTarget.set(r.target, emojis.set(r.emoji, by));
     }
     for (const [id, emojis] of byTarget) {
       const line = lines.get(id);
-      const reactions = [...emojis].filter(([, by]) => by.size).map(([emoji, by]) => ({ emoji, by: [...by] }));
+      const reactions = [...emojis].filter(([, by]) => by.size).map(([emoji, by]) => ({ emoji, by: [...by.values()] }));
       if (line && reactions.length) line.reactions = reactions;
     }
   }

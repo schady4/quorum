@@ -31,6 +31,10 @@ export type { RelayStore, RelayStoreOptions, RoomLog, MemberState } from "./rela
 export { RoomClient } from "./net/client.js";
 export type { RoomClientEvents } from "./net/client.js";
 
+// --- Who someone is, apart from their name -----------------------------------
+export { newIdentitySecret, identityFrom, personId } from "./net/identity.js";
+export type { Identity } from "./net/identity.js";
+
 // --- Auth + end-to-end encryption (one shared secret) ------------------------
 export { roomCrypto, deriveAuthToken, authMatches, OPEN_ROOM } from "./net/crypto.js";
 export type { RoomCrypto } from "./net/crypto.js";
@@ -39,8 +43,8 @@ export type { RoomCrypto } from "./net/crypto.js";
 export { putBlob, getBlob, blobBaseUrl, blobId, AUTH_HEADER } from "./net/blob.js";
 
 // --- Files in chat: the envelope a photo, GIF or file travels in ---------------
-export { encodeAttachment, parseAttachment, attachmentLabel, INLINE_LIMIT, MAX_FILE_BYTES } from "./core/attachment.js";
-export type { Attachment, AttachmentKind } from "./core/attachment.js";
+export { encodeAttachment, parseAttachment, attachmentLabel, INLINE_LIMIT, MAX_FILE_BYTES, STICKERS } from "./core/attachment.js";
+export type { Attachment, AttachmentKind, Sticker } from "./core/attachment.js";
 
 // --- Push: notify disconnected members of new messages (metadata only) -------
 export { expoPushSender, looksLikeExpoToken, EXPO_PUSH_ENDPOINT } from "./net/push.js";

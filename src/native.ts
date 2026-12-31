@@ -13,6 +13,10 @@
 export { RoomClient } from "./net/client.js";
 export type { RoomClientEvents } from "./net/client.js";
 
+// --- Who someone is, apart from their name -----------------------------------
+export { newIdentitySecret, identityFrom, personId } from "./net/identity.js";
+export type { Identity } from "./net/identity.js";
+
 // --- Auth + end-to-end encryption (one shared secret) ------------------------
 export { roomCrypto, deriveAuthToken, exportRoomKey, importRoomKey, authMatches, OPEN_ROOM } from "./net/crypto.js";
 export type { RoomCrypto } from "./net/crypto.js";

@@ -15,16 +15,17 @@
 // broadcast to the room, same as /fork /set /merge) and write through the same
 // credential store `quorum setup` uses, so either path stays in sync.
 
+import { roomIdentity } from "../config/identity.js";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { render, Box, Text, useInput, useApp, useStdout } from "ink";
 import type { Entry } from "../core/crdt.js";
 import { readChat, type ChatLine } from "../core/chat.js";
-import { attachmentLabel } from "../core/attachment.js";
+import { attachmentLabel, STICKERS } from "../core/attachment.js";
 import type { Ledger, MergeResolver } from "../core/ledger.js";
 import { RoomClient } from "../net/client.js";
 import { type Line, EMPTY, fromValue, insert, backspace, del, left, right, home, end, pushHistory, historyValue } from "./lineedit.js";
 import { windowForHeights, wrappedRows } from "./viewport.js";
-import { colorDepth, openFile, previewFile, sendFile } from "./media.js";
+import { colorDepth, openFile, previewFile, sendFile, sendSticker } from "./media.js";
 import type { Frame } from "./preview.js";
 import { hueIndex, INK_HANDLE_PALETTE } from "../ui/style.js";
 import { spawnAgent } from "../agent/spawn.js";
@@ -368,6 +369,21 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
             (e) => setNotice(`✗ not sent: ${e instanceof Error ? e.message : String(e)}`),
           );
         }
+      } else if (cmd === "sticker") {
+        if (!args[0]) {
+          // Short rows, so a name isn't split at the edge of the window.
+          const rows = Array.from({ length: Math.ceil(STICKERS.length / 6) }, (_, i) => STICKERS.slice(i * 6, i * 6 + 6).join(" · "));
+          setPanel(["Send one with /sticker <name>:", ...rows]);
+        }
+        else sendSticker(client, args[0].toLowerCase()).then(() => setNotice(""), (e) => setNotice(`✗ ${e instanceof Error ? e.message : String(e)}`));
+      } else if (cmd === "who") {
+        // The id stays the same when a name changes, so it shows who's who.
+        setPanel(
+          client.participants.map((p) => {
+            const what = client.agents.includes(p) ? "AI" : client.ids[p] ? `id ${client.ids[p]}` : "no id (older version)";
+            return `${safe(p)}${p === client.handle ? " (you)" : ""} · ${safe(what)}`;
+          }),
+        );
       } else if (cmd === "open") {
         const m = args[0] ? files[Number(args[0]) - 1] : files[files.length - 1];
         if (!m?.attachment) setNotice(files.length ? `usage: /open [1-${files.length}]` : "nobody has sent a picture or file yet");
@@ -387,7 +403,7 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
         }
       } else if (cmd === "help") {
         setNotice(
-          "/send <picture, GIF or file> · /open [n] · /images on|off · /fork [names] · /set <branch> <key> <value> · /merge <a> <b> · /agent <handle> [--provider <id>] [--model <id>] · /key <provider> <value> · your AI's tools: /connect <service> · /share <folder> · /tools · /allow /ask /never <name>.<tool> · /disconnect <name> · /unshare",
+          "/send <picture, GIF or file> · /sticker <name> · /who · /open [n] · /images on|off · /fork [names] · /set <branch> <key> <value> · /merge <a> <b> · /agent <handle> [--provider <id>] [--model <id>] · /key <provider> <value> · your AI's tools: /connect <service> · /share <folder> · /tools · /allow /ask /never <name>.<tool> · /disconnect <name> · /unshare",
         );
       } else {
         setNotice(`unknown command: /${cmd}`);
@@ -680,6 +696,7 @@ export interface RoomViewProps {
 
 export function runTui({ relayUrl, room, handle, key, resolver, onFirstOpen, store }: RoomViewProps): void {
   const client = new RoomClient(relayUrl, room, handle, key);
+  client.identity = roomIdentity(relayUrl, room);
   if (store) client.store = store;
   if (onFirstOpen) client.once("open", () => onFirstOpen(client));
   client.connect();

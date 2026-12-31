@@ -2,12 +2,12 @@
 
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, open, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readFile, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import { encodeAttachment, INLINE_LIMIT, MAX_FILE_BYTES, prettyBytes, type Attachment } from "../core/attachment.js";
+import { encodeAttachment, INLINE_LIMIT, isSticker, MAX_FILE_BYTES, prettyBytes, STICKERS, type Attachment, type Sticker } from "../core/attachment.js";
 import type { RoomClient } from "../net/client.js";
 import { pictureType, withoutDetails, type Frame, type Picture } from "./preview.js";
 
@@ -57,7 +57,22 @@ export async function sendFile(client: RoomClient, raw: string): Promise<Attachm
   return att;
 }
 
+const stickerBytes = async (name: Sticker): Promise<Uint8Array> => new Uint8Array(await readFile(new URL(`../../stickers/${name}.gif`, import.meta.url)));
+/** Where each sticker already is on the relay, so it's uploaded once per window. */
+const uploaded = new WeakMap<RoomClient, Map<Sticker, string>>();
+
+export async function sendSticker(client: RoomClient, name: string): Promise<void> {
+  if (!isSticker(name)) throw new Error(`there's no sticker called ${name}. Type /sticker to see them all`);
+  const bytes = await stickerBytes(name);
+  const ids = uploaded.get(client) ?? new Map<Sticker, string>();
+  uploaded.set(client, ids);
+  const blobId = ids.get(name) ?? (await client.putFile(bytes));
+  ids.set(name, blobId);
+  client.send(encodeAttachment({ kind: "image", name: `${name}.gif`, mime: "image/gif", size: bytes.length, blobId, sticker: name }));
+}
+
 export async function fileBytes(client: RoomClient, att: Attachment): Promise<Uint8Array> {
+  if (att.sticker) return stickerBytes(att.sticker);
   if (att.uri) return new Uint8Array(Buffer.from(att.uri.slice(att.uri.indexOf(",") + 1), "base64"));
   try {
     return await client.getFile(att.blobId!);

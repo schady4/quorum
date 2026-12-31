@@ -25,7 +25,7 @@ Meta/Llama, Kimi, and local / open-source models all plug in behind one adapter.
 - **One converged room** — every terminal is a CRDT replica, so windows stay in
   sync even under lag, with a DAG ledger tracking who (human or which model) said
   what.
-- **Pictures and GIFs** — `/send cat.gif` in a room. Terminals draw a small version, the
+- **Pictures, GIFs and stickers** — `/send cat.gif` or `/sticker fire` in a room. Terminals draw a small version, the
   phone app shows it in full, and it's encrypted like everything else.
 - **AI seats, model-agnostic** — Claude, GPT, Llama, Kimi, or a local model join
   as real participants. `@mention` to talk; they use MCP tools, loop, and can

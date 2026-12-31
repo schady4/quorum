@@ -8,13 +8,13 @@ import { join } from "node:path";
 import jpeg from "jpeg-js";
 import { GifWriter } from "omggif";
 import { PNG } from "pngjs";
-import { attachmentLabel, encodeAttachment, parseAttachment } from "../src/core/attachment.js";
+import { attachmentLabel, encodeAttachment, parseAttachment, STICKERS } from "../src/core/attachment.js";
 import { plainMessage, readChat } from "../src/core/chat.js";
 import type { Entry } from "../src/core/crdt.js";
 import { RoomClient } from "../src/net/client.js";
 import { getBlob, putBlob } from "../src/net/blob.js";
 import { startRelay } from "../src/relay/server.js";
-import { colorDepth, fileBytes, openFile, previewFile, sendFile, typedPath } from "../src/tui/media.js";
+import { colorDepth, fileBytes, openFile, previewFile, sendFile, sendSticker, typedPath } from "../src/tui/media.js";
 import { pictureType, preview, withoutDetails } from "../src/tui/preview.js";
 import { windowFor, windowForHeights, wrappedRows } from "../src/tui/viewport.js";
 
@@ -125,6 +125,15 @@ check("both arrive exactly", Buffer.compare(await fileBytes(bob, got[0]), readFi
 const raw = await getBlob(url.replace("ws", "http"), "pics", sentLarge.blobId!);
 check("the relay only holds it sealed", pictureType(raw) === undefined);
 check("previews what arrived", (await previewFile(bob, got[1], 30, 10, 24))[0].lines.length === 10 && (await previewFile(bob, got[0], 8, 4, 24)).length === 2);
+
+// --- stickers ---------------------------------------------------------------------
+await sendSticker(ada, "fire"); await sendSticker(ada, "fire");
+await until(() => bob.entries().length === 4);
+const stuck = readChat(bob.entries(), { forPeople: true }).slice(-2).map((m) => m.attachment!);
+check("a sticker is uploaded once and named in the message", stuck[0].sticker === "fire" && !!stuck[0].blobId && stuck[0].blobId === stuck[1].blobId, stuck);
+check("apps without stickers get the same picture", Buffer.compare(await bob.getFile(stuck[0].blobId!), await fileBytes(bob, stuck[0])) === 0);
+check("every sticker is here and moves", (await Promise.all(STICKERS.map(async (n) => preview(await fileBytes(bob, { ...stuck[0], sticker: n }), 12, 12, 24).length > 5))).every(Boolean));
+check("a sticker nobody has isn't sent, or believed", (await throws(() => sendSticker(ada, "../../x"), /no sticker/)) && parseAttachment(encodeAttachment({ ...stuck[0], sticker: "../../x" as never }))?.sticker === undefined);
 
 const shown: string[] = [];
 const o = await openFile(bob, got[0], (p) => void shown.push(p));

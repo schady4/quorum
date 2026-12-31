@@ -65,6 +65,10 @@ export class AgentSeat {
   private busy = false;
   private handled = new Set<string>();
   private trigger: TriggerPolicy;
+  private closed = false;
+  /** Seats this one started. They run on the same person's machine and key, so
+   *  they leave when it does. */
+  private readonly children = new Set<{ close(): void }>();
 
   constructor(private readonly opts: AgentSeatOptions) {
     this.client = new RoomClient(opts.relayUrl, opts.room, opts.handle, opts.key, "agent");
@@ -86,8 +90,21 @@ export class AgentSeat {
     this.client.connect();
   }
 
+  /** Leave the room, along with every seat this one started. If someone is
+   *  waiting on an answer, say it isn't coming. That message isn't checkpointed
+   *  as handled, so the seat still answers it if it comes back. */
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const child of this.children) child.close();
+    if (this.busy && this.client.connected) this.client.send("(I have to leave before I can answer that.)");
     this.client.close();
+  }
+
+  /** Tie another seat's stay to this one's. */
+  adopt(child: { close(): void }): void {
+    if (this.closed) child.close();
+    else this.children.add(child);
   }
 
   /** Fold the durable progress log into our in-memory handled set. On a fresh
@@ -103,6 +120,7 @@ export class AgentSeat {
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i];
       if (e.author === this.opts.handle) continue;
+      if (e.via) continue; // restored history, or someone using another's name
       if (this.handled.has(e.id)) break;
       if (this.trigger(e, entries, this.opts.handle)) return e;
     }
@@ -110,6 +128,7 @@ export class AgentSeat {
   }
 
   private async onUpdate(entries: Entry[]): Promise<void> {
+    if (this.closed) return;
     if (this.busy) return; // finish the current reply first; re-drain after
     this.syncCheckpoints(); // resume from durable progress before choosing a target
     const target = this.pickTarget(entries);
@@ -122,7 +141,8 @@ export class AgentSeat {
       const spec = parseDelegate(target.value, this.opts.handle);
       if (spec) {
         try {
-          this.client.send(`spinning up @${spec.handle} (${spec.providerId ?? "default"}${spec.model ? "/" + spec.model : ""}) to: ${spec.task}`);
+          // No @: that would be a mention, and the new seat would answer it too.
+          this.client.send(`spinning up ${spec.handle} (${spec.providerId ?? "default"}${spec.model ? "/" + spec.model : ""}) to: ${spec.task}`);
           this.opts.onDelegate(spec);
           this.client.checkpoint(target.id); // durably: this delegation is done
         } catch (err) {
@@ -136,7 +156,7 @@ export class AgentSeat {
     this.opts.onThinking?.();
     try {
       const reply = await this.opts.respond(entries, this.opts.handle);
-      if (reply) {
+      if (reply && !this.closed) {
         this.client.send(reply);
         this.client.checkpoint(target.id); // durably: this message is answered
         this.opts.onReply?.(reply);

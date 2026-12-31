@@ -260,7 +260,7 @@ export class SlackBridge {
       }
       for (let next = this.nextUnposted(); next && !this.closing; next = this.nextUnposted()) {
         try {
-          if (next.value.trim()) await this.gateway.post({ text: next.value, username: next.author, quorumOp: next.id });
+          if (next.value.trim()) await this.gateway.post({ text: next.value, username: next.via ? `${next.author} (sent by ${next.via})` : next.author, quorumOp: next.id });
         } catch (err) {
           if (!(err instanceof UndeliverableError)) throw err;
           this.log(`Slack rejected a message from ${next.author}, skipping it: ${err.message}`);

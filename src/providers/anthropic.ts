@@ -34,8 +34,15 @@ export const anthropic: ProviderAdapter = {
         system: req.system,
         messages: req.messages.map((m) => ({
           role: m.role === "assistant" ? "assistant" : "user",
-          content: m.content,
+          content:
+            m.raw ??
+            (m.toolResults
+              ? m.toolResults.map((r) => ({ type: "tool_result", tool_use_id: r.id, content: r.content, is_error: Boolean(r.isError) }))
+              : m.content),
         })),
+        ...(req.tools?.length
+          ? { tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) }
+          : {}),
       }),
       signal: req.signal,
     });
@@ -46,15 +53,22 @@ export const anthropic: ProviderAdapter = {
     }
 
     const data = (await res.json()) as {
-      content: { type: string; text?: string }[];
+      content: { type: string; text?: string; id?: string; name?: string; input?: unknown }[];
+      stop_reason?: string;
       usage?: { input_tokens?: number; output_tokens?: number };
     };
     const text = data.content
       .filter((b) => b.type === "text")
       .map((b) => b.text ?? "")
       .join("");
+    // Only a turn that stopped *for* tools has complete calls in it.
+    const toolCalls =
+      data.stop_reason === "tool_use"
+        ? data.content.filter((b) => b.type === "tool_use").map((b) => ({ id: b.id!, name: b.name!, input: b.input }))
+        : [];
     return {
       text,
+      ...(toolCalls.length ? { toolCalls, raw: data.content } : {}),
       usage: { inputTokens: data.usage?.input_tokens, outputTokens: data.usage?.output_tokens },
     };
   },

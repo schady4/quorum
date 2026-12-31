@@ -36,6 +36,31 @@ export interface ChatMessage {
   /** The author's handle in the room (human or AI seat). */
   author?: string;
   content: string;
+  /** On an assistant turn that called tools: the provider's own message, echoed
+   *  back untouched so nothing it needs (ids, reasoning) is lost. Opaque to
+   *  everything but the adapter that produced it. */
+  raw?: unknown;
+  /** On a user turn: results for every call in the assistant turn before it. */
+  toolResults?: (ToolResult & { id: string })[];
+}
+
+/** A tool the model may call, described the way MCP describes it. */
+export interface ToolSpec {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  /** Unvalidated model output; undefined if it wasn't parseable. */
+  input: unknown;
+}
+
+export interface ToolResult {
+  content: string;
+  isError?: boolean;
 }
 
 export interface GenerateRequest {
@@ -43,15 +68,17 @@ export interface GenerateRequest {
   system?: string;
   messages: ChatMessage[];
   maxTokens?: number;
-  /** Tool schemas (e.g. surfaced from MCP servers) the model may call. */
-  tools?: unknown[];
+  /** Tools (from MCP servers) the model may call. */
+  tools?: ToolSpec[];
   signal?: AbortSignal;
 }
 
 export interface GenerateResult {
   text: string;
-  /** Populated when the model asks to call a tool; the agent loop dispatches it. */
-  toolCalls?: { name: string; input: unknown }[];
+  /** Populated when the model stopped to call tools; the responder runs them. */
+  toolCalls?: ToolCall[];
+  /** The assistant turn to send back with the results. See ChatMessage.raw. */
+  raw?: unknown;
   usage?: { inputTokens?: number; outputTokens?: number };
 }
 

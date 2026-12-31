@@ -28,6 +28,10 @@ Meta/Llama, Kimi, and local / open-source models all plug in behind one adapter.
 - **AI seats, model-agnostic** — Claude, GPT, Llama, Kimi, or a local model join
   as real participants. `@mention` to talk; they use MCP tools, loop, and can
   **delegate** subtasks to other models.
+- **MCP both ways, under your rules** — share folders read-only with `--share`, or
+  connect MCP servers with `--tools`. Anything you don't list is off, and only you
+  can approve at your own terminal. `quorum mcp` lets any MCP client join a room.
+  See [Tools & Permissions](docs/wiki/Tools-and-Permissions.md).
 - **Secure by default** — one shared key gates joins *and* end-to-end-encrypts the
   traffic (AES-256-GCM). The relay is a **zero-knowledge mailbox** that only ever
   holds sealed bytes.

@@ -82,7 +82,7 @@ async function main(): Promise<void> {
   await wait(600); // ack -> spawn -> handoff -> child reply
 
   const authors = human.entries().map((e) => e.author);
-  check("lead acknowledged the delegation", human.entries().some((e) => e.author === "lead" && e.value.includes("spinning up @scribe")), authors.join(","));
+  check("lead acknowledged the delegation", human.entries().some((e) => e.author === "lead" && e.value.includes("spinning up scribe")), authors.join(","));
   check("delegated seat joined as its own participant", human.participants.includes("scribe"), human.participants.join(","));
   check("delegated seat did the task and shared it", human.entries().some((e) => e.author === "scribe" && e.value.includes("summarize the notes")), human.entries().filter((e) => e.author === "scribe").map((e) => e.value).join(" | "));
 

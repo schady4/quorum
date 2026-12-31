@@ -30,6 +30,10 @@ export interface Hello {
    *  relay tell a reconnect (same id reclaims its handle) from a collision (a
    *  different client wanting a handle that's already live). */
   clientId?: string;
+  /** A per-client secret that proves a reconnect is the same client. Unlike
+   *  `clientId`, which prefixes every op id and so is visible to the whole room,
+   *  the relay never sends this to anyone. */
+  resume?: string;
   /** Whether this seat is a human or an AI participant. Drives "last human out"
    *  detection — the torch is held by humans. Defaults to human when omitted. */
   kind?: "human" | "agent";

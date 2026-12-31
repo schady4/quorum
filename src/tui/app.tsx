@@ -474,6 +474,7 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
           visible.map((e) => (
             <Text key={e.id}>
               <Text color={colorFor(e.author)}>{e.author}</Text>
+              {e.via ? <Text dimColor> (sent by {e.via})</Text> : null}
               <Text color="gray"> │ </Text>
               {e.value}
             </Text>

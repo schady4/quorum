@@ -19,6 +19,8 @@ interface Member {
   handle: string;
   /** The client's stable id, used to distinguish a reconnect from a collision. */
   clientId?: string;
+  /** The secret that client has to present to reclaim this handle. */
+  resume?: string;
   /** Human or AI seat — so the roster can report who the humans are. */
   kind: "human" | "agent";
 }
@@ -92,6 +94,21 @@ export interface RelayOptions {
   maxOpsPerRoom?: number;
 }
 
+/** The form names are compared in, so "Ada", "ada " and "ada" plus an invisible
+ *  character are one name. */
+export function canonicalName(handle: unknown): string {
+  return typeof handle === "string" ? handle.normalize("NFKC").replace(/\p{C}/gu, "").replace(/\s+/g, " ").trim().toLowerCase() : "";
+}
+
+/** Mark an op whose author isn't the member who sent it. Restoring a backup does
+ *  this legitimately, so it's labelled rather than refused. A mark that's already
+ *  there stays, or re-sending a forged message would launder it. */
+function attribute(op: Op, sender: string): Op {
+  if (op.type !== "insert") return op;
+  const { via, ...rest } = op;
+  return op.author !== sender || via ? { ...rest, via: sender } : rest;
+}
+
 export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
   const rooms = new Map<string, Room>();
   const log = (...a: unknown[]) => opts.verbose && console.error(...a);
@@ -124,7 +141,7 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
     const newOps: Op[] = [];
     let after = ROOT;
     for (const e of keep) {
-      newOps.push({ type: "insert", id: e.id, after, value: e.value, author: e.author, ts: e.ts });
+      newOps.push({ type: "insert", id: e.id, after, value: e.value, author: e.author, ts: e.ts, ...(e.via ? { via: e.via } : {}) });
       after = e.id;
     }
     const keptIds = new Set(newOps.map((o) => o.id));
@@ -355,6 +372,12 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
             ws.close();
             return;
           }
+          const name = canonicalName(msg.handle);
+          if (!name || name.length > 64) {
+            send(ws, { t: "denied", reason: "choose a name between 1 and 64 characters" });
+            ws.close();
+            return;
+          }
           const r = room(msg.room);
 
           // Handle-uniqueness. If the handle is already held, decide by identity:
@@ -362,8 +385,10 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
           // a different, still-live client is refused so two people can't share
           // a handle. Reconnects are always safe — same clientId never denies.
           for (const [sock, m] of r.clients) {
-            if (sock === ws || m.handle !== msg.handle) continue;
-            const sameClient = msg.clientId != null && m.clientId === msg.clientId;
+            if (sock === ws || canonicalName(m.handle) !== name) continue;
+            // The client id is public (it prefixes every op id), so a client that
+            // sent a reconnect secret has to present it again.
+            const sameClient = m.resume ? msg.resume === m.resume : msg.clientId != null && m.clientId === msg.clientId;
             if (sameClient || isDead(sock)) {
               sock.terminate();
               r.clients.delete(sock);
@@ -376,7 +401,7 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
             break;
           }
 
-          r.clients.set(ws, { handle: msg.handle, clientId: msg.clientId, kind: msg.kind === "agent" ? "agent" : "human" });
+          r.clients.set(ws, { handle: msg.handle, clientId: msg.clientId, resume: msg.resume, kind: msg.kind === "agent" ? "agent" : "human" });
           joined = r;
           joinedName = msg.room;
           log(`+ ${msg.handle} joined ${msg.room} (${r.clients.size} here)`);
@@ -386,14 +411,16 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
         }
 
         if (msg.t === "op" && joined) {
-          const { op } = msg;
-          if (joined.seen.has(op.id)) return; // dedupe replayed ops
+          const member = joined.clients.get(ws);
+          if (!member) return; // this socket's seat was taken over by a reconnect
+          if (joined.seen.has(msg.op.id)) return; // dedupe replayed ops
+          const op = attribute(msg.op, member.handle);
           joined.seen.add(op.id);
           joined.ops.push(op);
           store?.appendOp(joinedName, op);
           broadcast(joined, { t: "op", op }, ws);
           // Notify any registered members who aren't connected right now.
-          const sender = joined.clients.get(ws)?.handle ?? (op as { author?: string }).author ?? "someone";
+          const sender = member.handle;
           notifyOffline(joined, joinedName, sender);
           return;
         }
@@ -421,7 +448,8 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
         // Ephemeral signals (typing, read receipts): fan out to the others and
         // forget. Never stored, so they don't appear in a welcome or a save.
         if (msg.t === "signal" && joined) {
-          broadcast(joined, { t: "signal", sig: msg.sig, from: msg.from, data: msg.data }, ws);
+          const from = joined.clients.get(ws)?.handle;
+          if (from) broadcast(joined, { t: "signal", sig: msg.sig, from, data: msg.data }, ws);
           return;
         }
 

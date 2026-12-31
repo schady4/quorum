@@ -17,14 +17,16 @@ One WebSocket per client. Every frame is a single newline-free JSON object
 
 ## Handshake
 
-1. Client → server **`hello`**: `{ t, room, handle, auth?, clientId? }`
+1. Client → server **`hello`**: `{ t, room, handle, auth?, clientId?, resume? }`
    - `auth` — the room auth token (see [Auth](#auth-one-secret-two-keys)); omitted for an open relay.
-   - `clientId` — a stable per-client id, unchanged across that client's reconnects.
+   - `clientId` — a stable per-client id, unchanged across that client's reconnects. It prefixes op ids, so it is public.
+   - `resume` — a random per-client secret, also unchanged across reconnects. When the holder of a live handle sent one, only a `hello` with the same value reclaims it. The relay never forwards it.
 2. Server → client, on success **`welcome`**: `{ t, room, participants, ops, ledgerOps, checkpointOps }`
    — the full replay logs so a joiner (or rejoiner) catches up.
 3. Server → client, on refusal **`denied`**: `{ t, reason }`, then the socket closes.
    A join is refused for a bad/missing auth token, or a handle already held by a
-   different live client. `denied` is terminal — clients must not retry it.
+   different live client. Handles are compared ignoring case, spacing and
+   invisible characters. `denied` is terminal — clients must not retry it.
 
 ## Frames after joining
 
@@ -43,6 +45,13 @@ Either direction unless noted:
 The relay appends each `op`/`ledger`/`checkpoint` to the room's log (deduped by
 `op.id`) and broadcasts it to the other clients. It never inspects payload
 content.
+
+**Attribution.** `author` is a claim by the sender. When a chat op's `author` isn't
+the handle its sender joined with, or it already carries `via`, the relay sets
+`via` to the sender's handle. Restoring a backup does this legitimately, so the op
+is kept. Show `via` next to the author and never act on such an op as if the author
+sent it. The relay also sets `from` on signals. Ledger ops and checkpoints are not
+checked.
 
 **Retention compaction.** With a persistent store, an optional `maxOpsPerRoom`
 keeps only the last N messages: the relay materializes the room's converged

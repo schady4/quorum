@@ -172,7 +172,7 @@ async function models(): Promise<void> {
   process.env.LOCAL_BASE_URL = `${base}/v1`;
 
   const tools = new ToolHost();
-  await tools.addFolders([docs]);
+  await tools.shareFolders([docs]);
   const entries = [{ id: "1", author: "ada", value: "@claude when is launch?" }];
   for (const providerId of ["anthropic", "local"]) {
     seen.length = 0;

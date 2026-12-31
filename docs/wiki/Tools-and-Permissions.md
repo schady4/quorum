@@ -3,6 +3,52 @@
 Every tool in Quorum is an [MCP](https://modelcontextprotocol.io) tool. It works
 both ways: an AI seat can use MCP servers, and any MCP client can join a room.
 
+## Connect a service from inside a room
+
+Join a room, add your AI with `/agent claude`, then type:
+
+```
+/connect notion
+```
+
+1. Your browser opens. Sign in to the service and approve Quorum.
+2. Go back to the room. It says how many tools were connected.
+3. Mention your AI: `@claude find our launch notes in Notion`.
+4. Before it uses a tool, your window shows exactly what it wants to do. Type
+   `yes` to allow it once, or `no`.
+
+`linear`, `notion` and `sentry` work by name. For any other service that offers
+browser sign-in, use its MCP address: `/connect https://mcp.example.com/mcp`.
+
+| Command | What it does |
+|---|---|
+| `/connect <service>` | Signs in and adds its tools. Each one asks you first |
+| `/share <folder>` | Lets your AI read a folder. It can't change anything |
+| `/tools` | Shows what your AI can use |
+| `/allow notion.<tool>` | Stops asking for that one tool |
+| `/ask notion.<tool>` | Goes back to asking |
+| `/never notion.<tool>` | Turns a tool off |
+| `/unshare` | Stops sharing all folders |
+| `/disconnect notion` | Removes the service and deletes its sign-in from this computer |
+
+These commands work only in your own window, only for AIs you added there, and are
+never sent to the room.
+
+**Good to know**
+
+- **Everyone sees the answers.** Anyone in the room can prompt your AI, and what
+  you approve can end up in the chat. It also goes to your AI provider.
+- **`/allow` applies to everyone's prompts,** not just yours. Keep anything that
+  writes, sends or deletes on ask.
+- **Each room starts with nothing connected.** Your sign-in is remembered, so
+  `/connect notion` is quick next time, but the tools are back on ask.
+- **Sign-ins are saved** in `~/.quorum/connections.json`, readable only by your user
+  account. `/disconnect` deletes the local copy. To cut off access completely, also
+  remove Quorum in the service's own settings.
+
+For a seat that runs without a room window, use `quorum agent lobby --as claude
+--connect notion`. It asks in that terminal.
+
 ## Give a seat some folders to read
 
 ```bash
@@ -18,7 +64,9 @@ credentials are refused, and text that looks like an API key is removed.
 sent to its AI provider. Name filters can miss a secret, so share a folder you'd
 be happy to paste into the chat.
 
-## Give a seat other MCP tools
+## Give a seat other MCP tools with a file
+
+Use this for MCP servers that run on your computer, or that need a fixed key.
 
 ```bash
 quorum agent lobby --as claude --tools tools.json
@@ -48,7 +96,7 @@ program itself does. Only use servers you trust.
 
 ## Who can approve what
 
-**Only the person at the seat's terminal.** Nothing typed in the room counts as
+**Only the person at the window or terminal running the AI.** Nothing typed in the room counts as
 approval, whoever it seems to come from. That's why Quorum has no accounts: a name
 tells you who is talking and never grants access.
 

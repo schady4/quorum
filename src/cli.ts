@@ -55,6 +55,7 @@ Usage:
   ${cmd("quorum agent")} <room> [--as <handle>] [--key <secret>] [--provider <id>] [--model <id>] [--relay <url>]
                                                Seat an AI participant in a room
       [--share <folder,folder>]                Let it read these folders (read-only)
+      [--connect <service,service>]            Sign in to MCP services; it asks before each use
       [--tools <file.json>]                    Let it use MCP tools, under your rules
   ${cmd("quorum mcp")} <room> [--as <handle>] [--relay <url>]
                                                Room as an MCP server, so any agent can join (key: QUORUM_KEY)
@@ -272,7 +273,7 @@ async function agent(args: string[]): Promise<void> {
     preflight.stop(`${style.ok(`✓ ${provider.label} is ready`)}`);
   }
 
-  const tools = flags.share !== undefined || flags.tools !== undefined ? await agentTools(flags) : undefined;
+  const tools = flags.share !== undefined || flags.tools !== undefined || flags.connect !== undefined ? await agentTools(flags) : undefined;
 
   // One "thinking…" spinner per seat handle, live for exactly the window
   // between a trigger and its reply — a slow model stays visibly working
@@ -316,7 +317,7 @@ async function agent(args: string[]): Promise<void> {
 
 /** Connect the tools a seat was given, and show the host what that allows. */
 async function agentTools(flags: Record<string, string>): Promise<{ host: ToolHost; onAsk?: (asking: boolean) => void }> {
-  const { ToolHost, loadToolsConfig, defaultAuditPath } = await import("./mcp/index.js");
+  const { ToolHost, loadToolsConfig, defaultAuditPath, openService, resolveService, openInBrowser } = await import("./mcp/index.js");
   const out: { host: ToolHost; onAsk?: (asking: boolean) => void } = {
     host: new ToolHost({
       approve: async (req) => {
@@ -329,8 +330,18 @@ async function agentTools(flags: Record<string, string>): Promise<{ host: ToolHo
       },
     }),
   };
-  if (flags.share !== undefined) await out.host.addFolders(flags.share.split(",").map((f) => f.trim()).filter(Boolean));
+  if (flags.share !== undefined) await out.host.shareFolders(flags.share.split(",").map((f) => f.trim()).filter(Boolean));
   if (flags.tools !== undefined) await out.host.addConfig(loadToolsConfig(flags.tools));
+  for (const target of (flags.connect ?? "").split(",").map((t) => t.trim()).filter(Boolean)) {
+    const { name, url } = resolveService(target);
+    const transport = await openService(name, url, {
+      onSignIn: (page) => {
+        console.error(`Sign in to ${name} in your browser. If it didn't open, go to:\n  ${page.href}`);
+        openInBrowser(page);
+      },
+    });
+    await out.host.connect(name, transport);
+  }
   if (flags.share) console.error(style.warn(`Sharing ${flags.share} read-only. Anyone in the room can ask to see what's in it, and what's read goes to the AI provider.`));
   for (const g of out.host.granted) console.error(`  ${g.permission === "allow" ? style.ok("allow") : style.warn("ask  ")} ${g.server}.${g.tool}`);
   console.error(style.dim(`Every tool call is logged to ${defaultAuditPath()}`));

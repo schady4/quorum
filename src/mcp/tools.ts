@@ -8,6 +8,7 @@
 //   never  is never offered to the model; every tool not listed is "never"
 
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -84,7 +85,7 @@ export function printable(value: unknown): string {
 interface Tool {
   server: string;
   tool: string;
-  permission: "allow" | "ask";
+  permission: Permission;
   client: Client;
   spec: ToolSpec;
 }
@@ -98,18 +99,50 @@ export interface ToolHostOptions {
 
 export class ToolHost {
   private readonly tools = new Map<string, Tool>();
-  private readonly clients: Client[] = [];
+  private readonly clients = new Map<string, Client>();
 
   constructor(private readonly opts: ToolHostOptions = {}) {}
 
   /** What the model is told about. Tools that are off don't appear at all. */
   get specs(): ToolSpec[] {
-    return [...this.tools.values()].map((t) => t.spec);
+    return [...this.tools.values()].filter((t) => t.permission !== "never").map((t) => t.spec);
   }
 
   /** For showing the host what they just granted. */
-  get granted(): { server: string; tool: string; permission: "allow" | "ask" }[] {
+  get granted(): { server: string; tool: string; permission: Permission }[] {
+    return this.all.filter((t) => t.permission !== "never");
+  }
+
+  /** Every known tool, including the ones that are off. */
+  get all(): { server: string; tool: string; permission: Permission }[] {
     return [...this.tools.values()].map(({ server, tool, permission }) => ({ server, tool, permission }));
+  }
+
+  has(server: string): boolean {
+    return this.clients.has(server);
+  }
+
+  /** Add a service with every tool on "ask". Returns how many it has. */
+  async connect(server: string, transport: Transport): Promise<number> {
+    await this.add(server, transport, "ask");
+    return this.all.filter((t) => t.server === server).length;
+  }
+
+  /** Stop a server and take its tools away. Returns whether it was there. */
+  async remove(server: string): Promise<boolean> {
+    const client = this.clients.get(server);
+    for (const [name, t] of this.tools) if (t.server === server) this.tools.delete(name);
+    this.clients.delete(server);
+    await client?.close().catch(() => {});
+    return client !== undefined;
+  }
+
+  /** Change the rule for one tool, or for all of a server's. Returns how many. */
+  setPermission(server: string, tool: string | undefined, permission: Permission): number {
+    const found = [...this.tools.values()].filter((t) => t.server === server && (tool === undefined || t.tool === tool));
+    if (!found.length) throw new Error(`there is no "${tool === undefined ? server : `${server}.${tool}`}" connected`);
+    for (const t of found) t.permission = permission;
+    return found.length;
   }
 
   async addConfig(config: ToolsConfig): Promise<void> {
@@ -126,17 +159,28 @@ export class ToolHost {
     }
   }
 
-  /** Share folders read-only. */
-  async addFolders(folders: string[]): Promise<void> {
-    const server = createFilesServer(folders);
+  /** Share folders read-only, in place of any shared before. */
+  async shareFolders(folders: string[]): Promise<void> {
+    const server = createFilesServer(folders); // throws before anything changes
+    await this.remove("shared");
     const [ours, theirs] = InMemoryTransport.createLinkedPair();
     await server.connect(theirs);
     await this.add("shared", ours, { list_files: "allow", read_file: "allow", search_files: "allow" });
   }
 
-  private async add(server: string, transport: Transport, rules: Record<string, Permission>): Promise<void> {
+  private async add(server: string, transport: Transport, rules: Record<string, Permission> | "ask"): Promise<void> {
+    if (this.clients.has(server)) throw new Error(`"${server}" is already connected`);
     const client = new Client({ name: "quorum", version: "1.0.0" });
-    this.clients.push(client);
+    this.clients.set(server, client);
+    try {
+      await this.offer(server, client, transport, rules);
+    } catch (e) {
+      await this.remove(server); // all of it or none of it
+      throw e;
+    }
+  }
+
+  private async offer(server: string, client: Client, transport: Transport, rules: Record<string, Permission> | "ask"): Promise<void> {
     try {
       await client.connect(transport);
     } catch (e) {
@@ -150,14 +194,18 @@ export class ToolHost {
       cursor = page.nextCursor;
     } while (cursor);
 
-    for (const [tool, permission] of Object.entries(rules)) {
+    for (const [tool, permission] of rules === "ask" ? offered.map((t) => [t.name, "ask"] as const) : Object.entries(rules)) {
       const def = offered.find((t) => t.name === tool);
       if (!def) throw new Error(`MCP server "${server}" has no tool "${tool}". It has: ${offered.map((t) => t.name).join(", ")}`);
       if (permission === "never") continue;
       // Providers accept only these characters, and at most 64 of them.
-      const name = `${server}__${tool}`.replace(/[^\w-]/g, "_").slice(0, 64);
+      let name = `${server}__${tool}`.replace(/[^\w-]/g, "_");
+      if (name.length > 64) name = `${name.slice(0, 55)}_${createHash("sha256").update(name).digest("hex").slice(0, 8)}`;
       if (this.tools.has(name)) throw new Error(`two tools share the name "${name}", rename one of the servers`);
-      this.tools.set(name, { server, tool, permission, client, spec: { name, description: def.description ?? "", inputSchema: def.inputSchema } });
+      // Providers reject these at the top level, and one bad tool would fail every
+      // reply. The server still checks the input itself.
+      const { anyOf: _any, oneOf: _one, allOf: _all, ...inputSchema } = def.inputSchema as Record<string, unknown>;
+      this.tools.set(name, { server, tool, permission, client, spec: { name, description: def.description ?? "", inputSchema } });
     }
   }
 
@@ -165,17 +213,21 @@ export class ToolHost {
    *  model gets a refusal or a failure as an ordinary result. */
   async call(name: string, input: unknown): Promise<ToolResult & { label: string }> {
     const t = this.tools.get(name);
-    if (!t) return this.finish(name, input, "refused", "That tool is not available.");
+    if (!t || t.permission === "never") return this.finish(name, input, "refused", "That tool is not available.");
     const label = `${t.server}.${t.tool}`;
     if (!isObject(input)) return this.finish(label, input, "failed", "The tool input was not a valid object.");
 
-    if (t.permission === "ask") {
+    const asked = t.permission === "ask";
+    if (asked) {
       const yes = await (this.opts.approve?.({ server: t.server, tool: t.tool, input }) ?? Promise.resolve(false)).catch(() => false);
       if (yes !== true) return this.finish(label, input, "refused", "The host did not approve this. Do not try again unless they ask you to.");
     }
+    // It may have been turned off or disconnected while the question was up.
+    const now = this.tools.get(name);
+    if (now !== t || (now.permission as Permission) === "never") return this.finish(label, input, "refused", "That tool is no longer available.");
     // Written before it runs: if it can't be recorded, it doesn't happen.
     try {
-      this.record(label, input, t.permission === "ask" ? "approved" : "allowed");
+      this.record(label, input, asked ? "approved" : "allowed");
     } catch {
       return { label: `${label} (refused)`, content: "The host's audit log can't be written, so tools are off.", isError: true };
     }
@@ -207,6 +259,6 @@ export class ToolHost {
   }
 
   async close(): Promise<void> {
-    await Promise.allSettled(this.clients.map((c) => c.close()));
+    await Promise.allSettled([...this.clients.keys()].map((s) => this.remove(s)));
   }
 }

@@ -5,7 +5,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { Entry } from "../core/crdt.js";
+import { readChat, withQuote, type ChatLine } from "../core/chat.js";
 import type { RoomClient } from "../net/client.js";
 
 const UNTRUSTED =
@@ -37,11 +37,11 @@ export function createRoomServer(client: RoomClient): McpServer {
   };
 
   // JSON, so a message can't be written to look like several people talking.
-  const show = (e: Entry) => ({ id: e.id, from: e.author, ...(e.via ? { actually_sent_by: e.via } : {}), text: e.value, ...(e.ts ? { at: new Date(e.ts).toISOString() } : {}) });
+  const show = (e: ChatLine) => ({ id: e.id, from: e.author, ...(e.via ? { actually_sent_by: e.via } : {}), text: withQuote(e), ...(e.ts ? { at: new Date(e.ts).toISOString() } : {}) });
   const reply = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 1) }] });
-  const mentions = (): Entry[] => {
+  const mentions = (): ChatLine[] => {
     const tag = `@${client.handle.toLowerCase()}`;
-    return client.entries().filter((e) => !seen.has(e.id) && !e.via && e.author !== client.handle && e.value.toLowerCase().includes(tag));
+    return readChat(client.entries()).filter((e) => !seen.has(e.id) && !e.via && e.author !== client.handle && e.text.toLowerCase().includes(tag));
   };
 
   server.registerTool(
@@ -49,7 +49,7 @@ export function createRoomServer(client: RoomClient): McpServer {
     { description: `Read the latest messages, oldest first. ${UNTRUSTED}`, inputSchema: { limit: z.number().int().min(1).max(200).default(30) }, annotations: { readOnlyHint: true } },
     async ({ limit }) => {
       await inRoom();
-      return reply(client.entries().slice(-limit).map(show));
+      return reply(readChat(client.entries()).slice(-limit).map(show));
     },
   );
   server.registerTool(

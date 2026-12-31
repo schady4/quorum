@@ -79,6 +79,14 @@ test("the native entry does not import the Node-only save/config/agent modules",
   ok(leaked.length === 0, `native graph pulled Node-only modules:\n      ${leaked.map((f) => f.slice(srcDir.length + 1)).join("\n      ")}`);
 });
 
+test("the phone tools entry reaches no `node:` builtin either", () => {
+  const seen = new Set<string>();
+  const nodeHits: string[] = [];
+  walk(resolve(srcDir, "tools.ts"), seen, nodeHits);
+  ok(seen.size >= 5, "expected the walk to actually traverse the graph");
+  ok(nodeHits.length === 0, `tools graph reaches node: builtins:\n      ${nodeHits.join("\n      ")}`);
+});
+
 if (failures.length) {
   console.log(`\n${passed} passed, ${failures.length} failed`);
   process.exit(1);

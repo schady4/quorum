@@ -93,6 +93,9 @@ check("a sign-in is never sent to another service with the same name", other.see
 
 check("an unreachable service says so plainly", (await errorOf(() => window_().run("connect", ["http://127.0.0.1:9/mcp", "gone"]))).startsWith("couldn't reach 127.0.0.1:9"));
 
+check("so does an address that isn't an MCP service", (await errorOf(() => window_().run("connect", [service.url.replace("/mcp", "/nope"), "gone"]))).includes("not as an MCP service"));
+check("a number address gets a sensible name", resolveService("http://127.0.0.1:9/mcp").name === "service");
+
 // --- hostile or cancelled sign-ins
 const waiting = window_();
 let result = errorOf(() => waiting.run("connect", [other.url, "other"]));
@@ -121,6 +124,24 @@ check("a folder can be shared mid-chat", (await again.host.call(read, { path: "m
 check("a bad folder changes nothing", (await errorOf(() => again.run("share", ["/"]))) !== "" && again.host.has("shared"));
 await again.run("unshare", []);
 check("unsharing takes it away at once", (await again.host.call(read, { path: "my docs/plan.md" })).isError === true);
+
+// --- files picked on a phone
+const { createFileTools, InMemoryTransport, ToolGate, TreeFiles } = await import("../src/tools.js");
+const file = (name: string, body: string | Uint8Array) => ({ name, bytes: async () => (typeof body === "string" ? new TextEncoder().encode(body) : body) });
+const picked = new TreeFiles([
+  { name: "Notes", children: () => [file("plan.md", "Launch Friday\nkey sk-ant-abcdefghijklmnopqrst"), file(".env", "X=1"), file("secrets.json", "{}"), { name: "sub", children: () => [file("deep.txt", "budget friday")] }] },
+  file("photo.jpg", new Uint8Array([1, 0, 2])),
+]);
+const gate = new ToolGate();
+const [ours, theirs] = InMemoryTransport.createLinkedPair();
+await createFileTools(picked).connect(theirs);
+await gate.attach("files", ours, { list_files: "allow", read_file: "allow", search_files: "allow" });
+const use = async (tool: string, input: unknown) => (await gate.call(`files__${tool}`, input)).content;
+check("phone files list without the secret ones", (await use("list_files", { path: "Notes" })) === "Notes/plan.md\nNotes/sub/", await use("list_files", { path: "Notes" }));
+check("phone files read, with keys removed", (await use("read_file", { path: "Notes/plan.md" })) === "Launch Friday\nkey [secret removed]");
+check("phone files search every level", (await use("search_files", { query: "friday" })) === "Notes/plan.md:1: Launch Friday\nNotes/sub/deep.txt:1: budget friday");
+for (const path of ["Notes/.env", "Notes/secrets.json", "Notes/../Notes/.env", "../etc/passwd", "/etc/passwd", "photo.jpg"]) check(`phone files refuse ${path}`, (await gate.call("files__read_file", { path })).isError === true);
+await gate.close();
 
 check("/tools lists what is on", (await again.run("tools", [])).join().includes("asks you first: search, delete_page"), await again.run("tools", []));
 await again.run("disconnect", ["notes"]);

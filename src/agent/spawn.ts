@@ -4,7 +4,7 @@
 // and hands it the task through the room — so the child joins as its own
 // participant and shares its work back to the group, exactly like any seat.
 
-import type { ToolHost } from "../mcp/tools.js";
+import type { ToolGate } from "../mcp/host.js";
 import { AgentSeat, type DelegateSpec } from "./seat.js";
 import { createModelResponder, createDelegateResponder } from "./responder.js";
 
@@ -24,11 +24,11 @@ export interface SpawnConfig {
   handoffDelayMs?: number;
   /** A worker seat is scoped to one delegated subtask: it answers from a bounded
    *  slice of context and publishes a single result, instead of joining the chat
-   *  on the full transcript. Delegated children are workers; the root seat isn't. */
+   *  as a participant. Delegated children are workers; the root seat isn't. */
   worker?: boolean;
   /** MCP tools for this seat. Not passed on to seats it delegates to: anyone in
    *  the room can start one of those. */
-  tools?: ToolHost;
+  tools?: ToolGate;
 }
 
 /** Create, wire, and start an AI seat that can also delegate. Returns the seat
@@ -37,7 +37,7 @@ export interface SpawnConfig {
 export function spawnAgent(cfg: SpawnConfig): AgentSeat {
   const handoff = cfg.handoffDelayMs ?? 400;
 
-  // A conversational participant reads the whole room; a delegated worker
+  // A conversational participant follows the room; a delegated worker
   // answers one scoped subtask from bounded context. Same seat machinery either
   // way — only the responder differs.
   const respond = cfg.worker

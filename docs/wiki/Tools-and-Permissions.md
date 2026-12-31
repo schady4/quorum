@@ -109,6 +109,18 @@ tells you who is talking and never grants access.
 Replies list the tools used, and every call is logged on the seat's computer in
 `~/.quorum/audit.jsonl`, including its input.
 
+## What an AI reads in the chat
+
+An AI gets the latest 24 messages, and only when someone mentions it. That's usually enough,
+and it keeps replies quick and cheap.
+
+If someone asks about something older ("what did we decide on Monday?", "catch me up on last
+week"), the AI can look it up in that room. Its reply then ends with
+`[tools used: older messages]`. It can't look into other rooms, and it's never given messages
+that were deleted. Everything it reads goes to its owner's AI provider.
+
+A helper started with `delegate` gets its task and the last 6 messages.
+
 ## Bring your own agent to a room
 
 `quorum mcp` serves a room to any MCP client. For Claude Code:

@@ -8,22 +8,10 @@
 import { constants, closeSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { z } from "zod";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { BLOCKED, createFileTools, cutLines, MAX_FILE, MAX_HITS, MAX_WALK, redact } from "./filetools.js";
 
-const MAX_FILE = 2 * 1024 * 1024;
-const MAX_TEXT = 60_000;
-const MAX_WALK = 5_000;
-const MAX_HITS = 50;
-
-/** Names that hold secrets, or are only noise. Every dotfile is refused too. */
-const BLOCKED =
-  /^(\..*|node_modules|id_(rsa|dsa|ecdsa|ed25519).*|.*\.(pem|key|p8|p12|pfx|jks|keystore|kdbx|tfstate|tfvars)|.*(credential|secret|password)s?.*\.(json|ya?ml|toml|ini|txt|env|csv|xml|properties)|(credential|secret|password)s?|.*\.env)$/i;
-
-const SECRETS =
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)|\b(sk-[\w-]{16,}|[sr]k_live_\w{16,}|(AKIA|ASIA)[0-9A-Z]{16}|gh[opsur]_\w{20,}|github_pat_\w{20,}|npm_\w{30,}|xox[a-z]-[\w-]{10,}|AIza[\w-]{30,})/g;
-
-export const redact = (text: string): string => text.replace(SECRETS, "[secret removed]");
+export { redact } from "./filetools.js";
 
 /** Is `path` the folder `root`, or inside it? */
 const inside = (root: string, path: string): boolean => {
@@ -100,13 +88,7 @@ export class SharedFolders {
   }
 
   read(path: string, startLine = 1): string {
-    const lines = this.text(this.locate(path).real).split("\n");
-    let out = "";
-    for (let i = startLine - 1; i < lines.length; i++) {
-      if (out && out.length + lines[i].length > MAX_TEXT) return `${out}\n[cut here: continue with start_line ${i + 1} of ${lines.length}]`;
-      out += (out ? "\n" : "") + lines[i].slice(0, MAX_TEXT);
-    }
-    return out;
+    return cutLines(this.text(this.locate(path).real), startLine);
   }
 
   search(query: string): string[] {
@@ -138,30 +120,4 @@ export class SharedFolders {
   }
 }
 
-export function createFilesServer(folders: string[]): McpServer {
-  const shared = new SharedFolders(folders);
-  const server = new McpServer({ name: "quorum-files", version: "1.0.0" });
-  const readOnly = { readOnlyHint: true, openWorldHint: false };
-  const text = (t: string) => ({ content: [{ type: "text" as const, text: t }] });
-
-  server.registerTool(
-    "list_files",
-    { description: "List a shared folder. Leave path out to see which folders are shared.", inputSchema: { path: z.string().optional() }, annotations: readOnly },
-    async ({ path }) => text(shared.list(path).join("\n") || "(empty)"),
-  );
-  server.registerTool(
-    "read_file",
-    {
-      description: "Read a shared text file, by the path list_files or search_files gave.",
-      inputSchema: { path: z.string(), start_line: z.number().int().min(1).optional() },
-      annotations: readOnly,
-    },
-    async ({ path, start_line }) => text(shared.read(path, start_line)),
-  );
-  server.registerTool(
-    "search_files",
-    { description: "Find lines containing some text (any case) in the shared folders.", inputSchema: { query: z.string().min(2) }, annotations: readOnly },
-    async ({ query }) => text(shared.search(query).join("\n") || "No matches."),
-  );
-  return server;
-}
+export const createFilesServer = (folders: string[]): McpServer => createFileTools(new SharedFolders(folders));

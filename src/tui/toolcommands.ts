@@ -165,9 +165,6 @@ export class ToolCommands {
         "What you approve can be repeated in this room, and goes to your AI provider.",
         `/tools lists them · /allow ${name}.<tool> stops asking for one · sign-in saved in ${connectionsPath()}`,
       ];
-    } catch (e) {
-      if (e instanceof TypeError && e.message === "fetch failed") throw new Error(`couldn't reach ${new URL(url).host}. Check the address and your connection.`);
-      throw e;
     } finally {
       this.connecting.delete(name);
     }

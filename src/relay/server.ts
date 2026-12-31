@@ -292,7 +292,7 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
       req.on("data", (c: Buffer) => {
         if (aborted) return;
         size += c.length;
-        if (size > maxBlobBytes || r.blobBytes + size > maxRoomBlobBytes) {
+        if (size > maxBlobBytes || size > maxRoomBlobBytes) {
           aborted = true;
           res.writeHead(413).end("blob too large");
           req.destroy();
@@ -303,6 +303,14 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
       req.on("end", () => {
         if (aborted) return;
         const bytes = new Uint8Array(Buffer.concat(chunks));
+        if (r.blobs.has(id)) { res.writeHead(200).end("ok"); return; } // sent twice at once
+        // A full room drops its oldest files, as the disk store does, rather than
+        // refusing every new one from then on.
+        for (const [old, b] of r.blobs) {
+          if (r.blobBytes + bytes.byteLength <= maxRoomBlobBytes) break;
+          r.blobs.delete(old);
+          r.blobBytes -= b.byteLength;
+        }
         r.blobs.set(id, bytes);
         r.blobBytes += bytes.byteLength;
         store?.saveBlob(roomName, id, bytes);

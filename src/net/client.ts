@@ -13,6 +13,7 @@ import type { BeliefState } from "../core/dag.js";
 import { decode, encode, type CheckpointOp, type ClientMsg } from "./protocol.js";
 import { roomCrypto, type RoomCrypto } from "./crypto.js";
 import { backend } from "./crypto-impl.js";
+import { blobBaseUrl, getBlob, putBlob } from "./blob.js";
 import type { RoomStore, StoredKind } from "../session/store.js";
 
 /** Progressive history: how many messages to open before the first update, and
@@ -446,6 +447,16 @@ export class RoomClient extends Emitter<RoomClientEvents> {
   }
   private sendMute(): void {
     if (this.muted !== undefined && this.live) this.ws!.send(encode({ t: "set-mute", muted: this.muted }));
+  }
+
+  /** Seal a file and leave it with the relay. Returns the id to share. */
+  putFile(bytes: Uint8Array): Promise<string> {
+    return putBlob(blobBaseUrl(this.url), this.room, this.crypto.encBytes(bytes), this.crypto.authToken || undefined);
+  }
+
+  /** Fetch a file someone left with the relay, and open it. */
+  async getFile(id: string): Promise<Uint8Array> {
+    return this.crypto.decBytes(await getBlob(blobBaseUrl(this.url), this.room, id, this.crypto.authToken || undefined));
   }
 
   /** Replay externally-built frames (e.g. from a saved .qdag bond) onto a room:

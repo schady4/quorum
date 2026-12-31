@@ -38,6 +38,10 @@ export type { RoomCrypto } from "./net/crypto.js";
 // --- The blob channel: large attachments, sealed, over the relay's store -----
 export { putBlob, getBlob, blobBaseUrl, blobId, AUTH_HEADER } from "./net/blob.js";
 
+// --- Files in chat: the envelope a photo, GIF or file travels in ---------------
+export { encodeAttachment, parseAttachment, attachmentLabel, INLINE_LIMIT, MAX_FILE_BYTES } from "./core/attachment.js";
+export type { Attachment, AttachmentKind } from "./core/attachment.js";
+
 // --- Push: notify disconnected members of new messages (metadata only) -------
 export { expoPushSender, looksLikeExpoToken, EXPO_PUSH_ENDPOINT } from "./net/push.js";
 export type { PushMessage, PushSender } from "./net/push.js";

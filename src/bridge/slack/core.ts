@@ -18,6 +18,7 @@
 //     included. What came from Slack is recognized by op id, never by handle, so
 //     people who share a name can't mask each other.
 
+import { plainMessage } from "../../core/chat.js";
 import type { Entry } from "../../core/crdt.js";
 import { parseQuorumCommand, QUORUM_HELP } from "./commands.js";
 import type { CursorStore } from "./cursors.js";
@@ -260,7 +261,8 @@ export class SlackBridge {
       }
       for (let next = this.nextUnposted(); next && !this.closing; next = this.nextUnposted()) {
         try {
-          if (next.value.trim()) await this.gateway.post({ text: next.value, username: next.via ? `${next.author} (sent by ${next.via})` : next.author, quorumOp: next.id });
+          const text = plainMessage(next.value); // reactions, edits and files aren't text
+          if (text?.trim()) await this.gateway.post({ text, username: next.via ? `${next.author} (sent by ${next.via})` : next.author, quorumOp: next.id });
         } catch (err) {
           if (!(err instanceof UndeliverableError)) throw err;
           this.log(`Slack rejected a message from ${next.author}, skipping it: ${err.message}`);

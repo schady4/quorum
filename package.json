@@ -103,7 +103,7 @@
     "test:summary": "tsx test/summary.test.ts",
     "test:relaypersist": "tsx test/relaypersist.test.ts",
     "test:compaction": "tsx test/compaction.test.ts",
-    "test:all": "npm run test && npm run test:net && npm run test:agent && npm run test:delegate && npm run test:ledger && npm run test:session && npm run test:config && npm run test:router && npm run test:responder && npm run test:durable && npm run test:reconnect && npm run test:auth && npm run test:keepalive && npm run test:e2e && npm run test:vanish && npm run test:tui && npm run test:style && npm run test:sdk && npm run test:persist && npm run test:torchbearer && npm run test:revive && npm run test:restore && npm run test:native && npm run test:signal && npm run test:blob && npm run test:push && npm run test:summary && npm run test:relaypersist && npm run test:compaction && npm run test:invite && npm run test:bridge && npm run test:bridge-live && npm run test:skill && npm run test:history && npm run test:mcp && npm run test:names && npm run test:leave && npm run test:connect && npm run test:context",
+    "test:all": "npm run test && npm run test:net && npm run test:agent && npm run test:delegate && npm run test:ledger && npm run test:session && npm run test:config && npm run test:router && npm run test:responder && npm run test:durable && npm run test:reconnect && npm run test:auth && npm run test:keepalive && npm run test:e2e && npm run test:vanish && npm run test:tui && npm run test:style && npm run test:sdk && npm run test:persist && npm run test:torchbearer && npm run test:revive && npm run test:restore && npm run test:native && npm run test:signal && npm run test:blob && npm run test:push && npm run test:summary && npm run test:relaypersist && npm run test:compaction && npm run test:invite && npm run test:bridge && npm run test:bridge-live && npm run test:skill && npm run test:history && npm run test:mcp && npm run test:names && npm run test:leave && npm run test:connect && npm run test:context && npm run test:images",
     "typecheck": "tsc --noEmit",
     "test:restore": "tsx test/restore.test.ts",
     "test:invite": "tsx test/invite.test.ts",
@@ -115,7 +115,8 @@
     "test:names": "tsx test/names.test.ts",
     "test:leave": "tsx test/leave.test.ts",
     "test:connect": "tsx test/connect.test.ts",
-    "test:context": "tsx test/context.test.ts"
+    "test:context": "tsx test/context.test.ts",
+    "test:images": "tsx test/images.test.ts"
   },
   "keywords": [
     "multiplayer-ai",
@@ -130,6 +131,8 @@
   ],
   "devDependencies": {
     "@types/node": "^26.2.0",
+    "@types/omggif": "^1.0.5",
+    "@types/pngjs": "^6.0.5",
     "@types/react": "^19.2.18",
     "@types/ws": "^8.18.1",
     "tsx": "^4.19.0",
@@ -141,6 +144,9 @@
     "@noble/hashes": "^2.3.0",
     "@scure/base": "^1.2.6",
     "ink": "^7.1.1",
+    "jpeg-js": "^0.4.4",
+    "omggif": "^1.0.10",
+    "pngjs": "^7.0.0",
     "react": "^19.2.8",
     "ws": "^8.21.3",
     "zod": "^4.6.7"

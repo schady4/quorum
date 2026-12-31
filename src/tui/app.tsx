@@ -15,13 +15,18 @@
 // broadcast to the room, same as /fork /set /merge) and write through the same
 // credential store `quorum setup` uses, so either path stays in sync.
 
-import React, { useEffect, useRef, useState } from "react";
+import { roomIdentity } from "../config/identity.js";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { render, Box, Text, useInput, useApp, useStdout } from "ink";
 import type { Entry } from "../core/crdt.js";
+import { readChat, type ChatLine } from "../core/chat.js";
+import { attachmentLabel, STICKERS } from "../core/attachment.js";
 import type { Ledger, MergeResolver } from "../core/ledger.js";
 import { RoomClient } from "../net/client.js";
 import { type Line, EMPTY, fromValue, insert, backspace, del, left, right, home, end, pushHistory, historyValue } from "./lineedit.js";
-import { windowFor, clampOffset } from "./viewport.js";
+import { windowForHeights, wrappedRows } from "./viewport.js";
+import { colorDepth, openFile, previewFile, sendFile, sendSticker } from "./media.js";
+import type { Frame } from "./preview.js";
 import { hueIndex, INK_HANDLE_PALETTE } from "../ui/style.js";
 import { spawnAgent } from "../agent/spawn.js";
 import type { AgentSeat } from "../agent/seat.js";
@@ -50,6 +55,20 @@ export function deniedHelp(reason: string, relayUrl: string): string {
     `(it looks like: quorum join <room> --relay ${relayUrl} --key <key>), or if that's ` +
     `you, check that terminal for the key it printed.`
   );
+}
+
+const PREVIEW_COLS = 44;
+const PREVIEW_ROWS = 12;
+/** How long a GIF moves for once it's on screen. `/open` plays it for longer. */
+const PLAY_MS = 12_000;
+
+/** Other people's text, without the control codes that could draw on the screen. */
+const safe = (s: string): string => s.replace(/\t/g, "  ").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "");
+
+function frameAt(frames: Frame[], ms: number): Frame {
+  if (frames.length === 1 || ms > PLAY_MS) return frames[0];
+  let t = ms % frames.reduce((n, f) => n + f.ms, 0);
+  return frames.find((f) => (t -= f.ms) < 0) ?? frames[0];
 }
 
 /** Display-only masking for `/key <provider> <secret>` while it's being typed
@@ -158,8 +177,15 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
   const { stdout } = useStdout();
   const [rows, setRows] = useState(stdout.rows || 24);
   const [offset, setOffset] = useState(0);
-  const viewportRef = useRef(1);
-  const prevLen = useRef(entries.length);
+  // The room as people see it: edits applied, reactions gathered, files named.
+  const chat = useMemo(() => readChat(entries, { forPeople: true }), [entries]);
+  const files = useMemo(() => chat.filter((m) => m.attachment), [chat]);
+  const prevLen = useRef(chat.length);
+  // Pictures drawn in the window, by message. An empty list means "no preview".
+  const depth = colorDepth(stdout);
+  const [images, setImages] = useState(depth >= 8);
+  const previews = useRef(new Map<string, { frames: Frame[]; since: number }>());
+  const [, setTick] = useState(0);
 
   useEffect(() => {
     const onUpdate = (e: Entry[]) => setEntries([...e]);
@@ -215,10 +241,10 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
   // Auto-scroll: pinned to the newest when at the bottom; hold position (shift
   // by the number of new messages) when the reader has scrolled up.
   useEffect(() => {
-    const delta = entries.length - prevLen.current;
-    prevLen.current = entries.length;
-    if (delta > 0) setOffset((o) => (o > 0 ? clampOffset(entries.length, viewportRef.current, o + delta) : 0));
-  }, [entries.length]);
+    const delta = chat.length - prevLen.current;
+    prevLen.current = chat.length;
+    if (delta > 0) setOffset((o) => (o > 0 ? Math.min(chat.length - 1, o + delta) : 0));
+  }, [chat.length]);
 
   function runCommand(line: string): void {
     const [cmd, ...args] = line.slice(1).trim().split(/\s+/);
@@ -333,9 +359,51 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
         getTools()
           .then((t) => t.run(cmd, args))
           .then(setPanel, (e) => setPanel([`✗ ${e instanceof Error ? e.message : String(e)}`]));
+      } else if (cmd === "send") {
+        const path = line.trim().slice("/send".length).trim();
+        if (!path) setNotice("usage: /send <picture, GIF or file>  ·  you can drag one onto this window after typing /send");
+        else {
+          setNotice("sending…");
+          sendFile(client, path).then(
+            (a) => setNotice(`sent ${safe(attachmentLabel(a))} to everyone in the room`),
+            (e) => setNotice(`✗ not sent: ${e instanceof Error ? e.message : String(e)}`),
+          );
+        }
+      } else if (cmd === "sticker") {
+        if (!args[0]) {
+          // Short rows, so a name isn't split at the edge of the window.
+          const rows = Array.from({ length: Math.ceil(STICKERS.length / 6) }, (_, i) => STICKERS.slice(i * 6, i * 6 + 6).join(" · "));
+          setPanel(["Send one with /sticker <name>:", ...rows]);
+        }
+        else sendSticker(client, args[0].toLowerCase()).then(() => setNotice(""), (e) => setNotice(`✗ ${e instanceof Error ? e.message : String(e)}`));
+      } else if (cmd === "who") {
+        // The id stays the same when a name changes, so it shows who's who.
+        setPanel(
+          client.participants.map((p) => {
+            const what = client.agents.includes(p) ? "AI" : client.ids[p] ? `id ${client.ids[p]}` : "no id (older version)";
+            return `${safe(p)}${p === client.handle ? " (you)" : ""} · ${safe(what)}`;
+          }),
+        );
+      } else if (cmd === "open") {
+        const m = args[0] ? files[Number(args[0]) - 1] : files[files.length - 1];
+        if (!m?.attachment) setNotice(files.length ? `usage: /open [1-${files.length}]` : "nobody has sent a picture or file yet");
+        else {
+          setNotice("opening…");
+          openFile(client, m.attachment).then(
+            (o) => setNotice(o.shown ? `opened ${o.path}` : `saved to ${o.path} · not opened, because it isn't a picture. Only open it if you trust who sent it`),
+            (e) => setNotice(`✗ ${e instanceof Error ? e.message : String(e)}`),
+          );
+        }
+      } else if (cmd === "images") {
+        if (depth < 8) setNotice("this terminal can't show pictures · /open still works");
+        else if (args[0] !== "on" && args[0] !== "off") setNotice("usage: /images on | off");
+        else {
+          setImages(args[0] === "on");
+          setNotice(args[0] === "on" ? "showing pictures" : "hiding pictures · /open still works");
+        }
       } else if (cmd === "help") {
         setNotice(
-          "/fork [names] · /set <branch> <key> <value> · /merge <a> <b> · /agent <handle> [--provider <id>] [--model <id>] · /key <provider> <value> · your AI's tools: /connect <service> · /share <folder> · /tools · /allow /ask /never <name>.<tool> · /disconnect <name> · /unshare",
+          "/send <picture, GIF or file> · /sticker <name> · /who · /open [n] · /images on|off · /fork [names] · /set <branch> <key> <value> · /merge <a> <b> · /agent <handle> [--provider <id>] [--model <id>] · /key <provider> <value> · your AI's tools: /connect <service> · /share <folder> · /tools · /allow /ask /never <name>.<tool> · /disconnect <name> · /unshare",
         );
       } else {
         setNotice(`unknown command: /${cmd}`);
@@ -352,9 +420,47 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
   const box = question ?? panel;
   const boxRows = box.reduce((n, l) => n + Math.max(1, Math.ceil(l.length / Math.max(20, (stdout.columns || 80) - 4))), 0);
   const viewportRows = Math.max(3, rows - (12 + ledgerHeight(client.ledger) + boxRows));
-  viewportRef.current = viewportRows;
-  const win = windowFor(entries.length, viewportRows, offset);
-  const visible = entries.slice(win.start, win.end);
+  const cols = stdout.columns || 80;
+  // A picture never takes more than about half the messages' space.
+  const picRows = Math.min(PREVIEW_ROWS, Math.floor(viewportRows / 2));
+  const canDraw = images && picRows >= 3;
+  const extra = (m: ChatLine): string => {
+    const r = m.reactions?.map((x) => `${safe(x.emoji)}${x.by.length > 1 ? ` ${x.by.length}` : ""}`).join("  ");
+    return `${m.edited ? " (edited)" : ""}${m.attachment ? `  [${files.indexOf(m) + 1}]` : ""}${r ? `  ${r}` : ""}`;
+  };
+  const quote = (m: ChatLine): string => (m.replyTo ? `↪ ${safe(m.replyTo.author)}: ${safe(m.replyTo.text).replace(/\n/g, " ").slice(0, 50)} · ` : "");
+  const heights = chat.map((m) => {
+    const text = `${m.author}${m.via ? ` (sent by ${m.via})` : ""} │ ${quote(m)}${safe(m.text)}${extra(m)}`;
+    const pic = canDraw ? previews.current.get(m.id)?.frames[0]?.lines.length ?? 0 : 0;
+    return pic + wrappedRows(text, cols);
+  });
+  const win = windowForHeights(heights, viewportRows, offset);
+  const visible = chat.slice(win.start, win.end);
+
+  // Fetch and draw the pictures on screen, one at a time.
+  const wanted = canDraw ? visible.find((m) => m.attachment?.kind === "image" && !previews.current.has(m.id)) : undefined;
+  const loading = useRef(false);
+  useEffect(() => {
+    if (!wanted?.attachment || loading.current) return;
+    loading.current = true;
+    previewFile(client, wanted.attachment, Math.min(PREVIEW_COLS, cols - 2), picRows, depth)
+      .catch((): Frame[] => [])
+      .then((frames) => {
+        loading.current = false;
+        previews.current.set(wanted.id, { frames, since: Date.now() });
+        for (const id of previews.current.keys()) if (previews.current.size > 30) previews.current.delete(id);
+        setTick((n) => n + 1);
+      });
+  });
+  const moving = canDraw && visible.some((m) => {
+    const p = previews.current.get(m.id);
+    return p && p.frames.length > 1 && Date.now() - p.since < PLAY_MS;
+  });
+  useEffect(() => {
+    if (!moving) return;
+    const t = setInterval(() => setTick((n) => n + 1), 120);
+    return () => clearInterval(t);
+  }, [moving]);
 
   function quit(): void {
     closing.current = true;
@@ -414,8 +520,9 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
     }
 
     // Scroll the message history.
-    if (key.pageUp) return setOffset((o) => clampOffset(entries.length, viewportRows, o + Math.max(1, viewportRows - 1)));
-    if (key.pageDown) return setOffset((o) => clampOffset(entries.length, viewportRows, o - Math.max(1, viewportRows - 1)));
+    const page = Math.max(1, visible.length - 1);
+    if (key.pageUp) return setOffset(chat.length - windowForHeights(heights, viewportRows, win.hiddenBelow + page).end);
+    if (key.pageDown) return setOffset(Math.max(0, win.hiddenBelow - page));
 
     if (key.return) {
       const text = line.value.trim();
@@ -512,16 +619,22 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
       </Text>
 
       <Box flexDirection="column" paddingY={1}>
-        {entries.length === 0 ? (
+        {chat.length === 0 ? (
           <Text color="gray">no messages yet — say something, or /help for thread commands</Text>
         ) : (
           visible.map((e) => (
-            <Text key={e.id}>
-              <Text color={colorFor(e.author)}>{e.author}</Text>
-              {e.via ? <Text dimColor> (sent by {e.via})</Text> : null}
-              <Text color="gray"> │ </Text>
-              {e.value}
-            </Text>
+            <Box key={e.id} flexDirection="column">
+              <Text>
+                <Text color={colorFor(e.author)}>{safe(e.author)}</Text>
+                {e.via ? <Text dimColor> (sent by {safe(e.via)})</Text> : null}
+                <Text color="gray"> │ {quote(e)}</Text>
+                {safe(e.text)}
+                <Text color="gray">{extra(e)}</Text>
+              </Text>
+              {canDraw && previews.current.get(e.id)?.frames.length
+                ? frameAt(previews.current.get(e.id)!.frames, Date.now() - previews.current.get(e.id)!.since).lines.map((l, i) => <Text key={i} wrap="truncate">{l}</Text>)
+                : null}
+            </Box>
           ))
         )}
       </Box>
@@ -583,6 +696,7 @@ export interface RoomViewProps {
 
 export function runTui({ relayUrl, room, handle, key, resolver, onFirstOpen, store }: RoomViewProps): void {
   const client = new RoomClient(relayUrl, room, handle, key);
+  client.identity = roomIdentity(relayUrl, room);
   if (store) client.store = store;
   if (onFirstOpen) client.once("open", () => onFirstOpen(client));
   client.connect();

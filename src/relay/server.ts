@@ -5,11 +5,13 @@
 // shared one.
 
 import http from "node:http";
+import { randomBytes } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { createSurface, ROOT, type Op } from "../core/crdt.js";
 import type { LedgerOp } from "../core/ledger.js";
-import { decode, encode, type CheckpointOp, type ServerMsg } from "../net/protocol.js";
+import { decode, encode, type CheckpointOp, type Hello, type ServerMsg } from "../net/protocol.js";
 import { authMatches } from "../net/crypto.js";
+import { checkProof, joinProof, personId } from "../net/identity.js";
 import { AUTH_HEADER } from "../net/blob.js";
 import { expoPushSender, looksLikeExpoToken, type PushSender, type PushMessage } from "../net/push.js";
 import type { RelayStore } from "./store.js";
@@ -23,7 +25,12 @@ interface Member {
   resume?: string;
   /** Human or AI seat — so the roster can report who the humans are. */
   kind: "human" | "agent";
+  /** Their person id, once proved. */
+  who?: string;
 }
+
+/** Frames held while a joiner proves who they are. */
+const MAX_HELD = 2000;
 
 interface Room {
   /** Append-only chat-surface op log, deduped by op id. */
@@ -102,11 +109,15 @@ export function canonicalName(handle: unknown): string {
 
 /** Mark an op whose author isn't the member who sent it. Restoring a backup does
  *  this legitimately, so it's labelled rather than refused. A mark that's already
- *  there stays, or re-sending a forged message would launder it. */
-function attribute(op: Op, sender: string): Op {
+ *  there stays, or re-sending a forged message would launder it. The person id is
+ *  only ever the sender's own: a claim to someone else's is dropped and marked. */
+function attribute(op: Op, sender: Member): Op {
   if (op.type !== "insert") return op;
-  const { via, ...rest } = op;
-  return op.author !== sender || via ? { ...rest, via: sender } : rest;
+  const { via, who, ...rest } = op;
+  const others = who !== undefined && who !== sender.who;
+  const relayed = op.author !== sender.handle || !!via || others;
+  const mine = sender.who !== undefined && !others && (who === sender.who || !relayed);
+  return { ...rest, ...(relayed ? { via: sender.handle } : {}), ...(mine ? { who: sender.who } : {}) };
 }
 
 export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
@@ -141,7 +152,7 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
     const newOps: Op[] = [];
     let after = ROOT;
     for (const e of keep) {
-      newOps.push({ type: "insert", id: e.id, after, value: e.value, author: e.author, ts: e.ts, ...(e.via ? { via: e.via } : {}) });
+      newOps.push({ type: "insert", id: e.id, after, value: e.value, author: e.author, ts: e.ts, ...(e.via ? { via: e.via } : {}), ...(e.who ? { who: e.who } : {}) });
       after = e.id;
     }
     const keptIds = new Set(newOps.map((o) => o.id));
@@ -214,6 +225,8 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
   };
 
   const roster = (r: Room): string[] => [...r.clients.values()].map((m) => m.handle);
+  const idRoster = (r: Room): Record<string, string> =>
+    Object.fromEntries([...r.clients.values()].flatMap((m) => (m.who ? [[m.handle, m.who]] : [])));
   const agentRoster = (r: Room): string[] => [...r.clients.values()].filter((m) => m.kind === "agent").map((m) => m.handle);
 
   // Liveness: a socket that fails to answer a ping between beats is presumed
@@ -292,7 +305,7 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
       req.on("data", (c: Buffer) => {
         if (aborted) return;
         size += c.length;
-        if (size > maxBlobBytes || r.blobBytes + size > maxRoomBlobBytes) {
+        if (size > maxBlobBytes || size > maxRoomBlobBytes) {
           aborted = true;
           res.writeHead(413).end("blob too large");
           req.destroy();
@@ -303,6 +316,14 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
       req.on("end", () => {
         if (aborted) return;
         const bytes = new Uint8Array(Buffer.concat(chunks));
+        if (r.blobs.has(id)) { res.writeHead(200).end("ok"); return; } // sent twice at once
+        // A full room drops its oldest files, as the disk store does, rather than
+        // refusing every new one from then on.
+        for (const [old, b] of r.blobs) {
+          if (r.blobBytes + bytes.byteLength <= maxRoomBlobBytes) break;
+          r.blobs.delete(old);
+          r.blobBytes -= b.byteLength;
+        }
         r.blobs.set(id, bytes);
         r.blobBytes += bytes.byteLength;
         store?.saveBlob(roomName, id, bytes);
@@ -354,15 +375,37 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
     wss.on("connection", (ws: WebSocket) => {
       let joined: Room | null = null;
       let joinedName = "";
+      /** A joiner who still has to prove who they are, and what they sent meanwhile. */
+      let proving: { hello: Hello; nonce: string; held: Buffer[] } | null = null;
       alive.set(ws, true);
       ws.on("pong", () => alive.set(ws, true));
 
-      ws.on("message", (data: Buffer) => {
+      const receive = (data: Buffer): void => {
         let msg;
         try {
           msg = decode(data.toString());
         } catch {
           return; // ignore malformed frames
+        }
+
+        if (proving && msg.t !== "hello" && msg.t !== "prove") {
+          if (proving.held.length < MAX_HELD) proving.held.push(data);
+          return;
+        }
+
+        let who: string | undefined;
+        const held = proving?.held ?? [];
+        if (msg.t === "prove") {
+          if (!proving) return;
+          const { hello, nonce } = proving;
+          proving = null;
+          if (!checkProof(hello.person!, joinProof(hello.room, hello.handle, nonce), msg.sig)) {
+            send(ws, { t: "denied", reason: "couldn't confirm who you are" });
+            ws.close();
+            return;
+          }
+          who = personId(hello.person);
+          msg = hello;
         }
 
         if (msg.t === "hello") {
@@ -376,6 +419,11 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
           if (!name || name.length > 64) {
             send(ws, { t: "denied", reason: "choose a name between 1 and 64 characters" });
             ws.close();
+            return;
+          }
+          if (!who && personId(msg.person)) {
+            proving = { hello: msg, nonce: randomBytes(24).toString("base64url"), held: [] };
+            send(ws, { t: "challenge", nonce: proving.nonce });
             return;
           }
           const r = room(msg.room);
@@ -401,12 +449,13 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
             break;
           }
 
-          r.clients.set(ws, { handle: msg.handle, clientId: msg.clientId, resume: msg.resume, kind: msg.kind === "agent" ? "agent" : "human" });
+          r.clients.set(ws, { handle: msg.handle, clientId: msg.clientId, resume: msg.resume, kind: msg.kind === "agent" ? "agent" : "human", who });
           joined = r;
           joinedName = msg.room;
           log(`+ ${msg.handle} joined ${msg.room} (${r.clients.size} here)`);
-          send(ws, { t: "welcome", room: msg.room, participants: roster(r), agents: agentRoster(r), ops: r.ops, ledgerOps: r.ledgerOps, checkpointOps: r.checkpointOps });
-          broadcast(r, { t: "presence", participants: roster(r), agents: agentRoster(r) });
+          send(ws, { t: "welcome", room: msg.room, participants: roster(r), agents: agentRoster(r), ids: idRoster(r), ops: r.ops, ledgerOps: r.ledgerOps, checkpointOps: r.checkpointOps });
+          broadcast(r, { t: "presence", participants: roster(r), agents: agentRoster(r), ids: idRoster(r) });
+          for (const frame of held) receive(frame);
           return;
         }
 
@@ -414,7 +463,7 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
           const member = joined.clients.get(ws);
           if (!member) return; // this socket's seat was taken over by a reconnect
           if (joined.seen.has(msg.op.id)) return; // dedupe replayed ops
-          const op = attribute(msg.op, member.handle);
+          const op = attribute(msg.op, member);
           joined.seen.add(op.id);
           joined.ops.push(op);
           store?.appendOp(joinedName, op);
@@ -476,12 +525,13 @@ export function startRelay(opts: RelayOptions): Promise<RelayHandle> {
             persistMembers(joinedName, joined);
           }
         }
-      });
+      };
+      ws.on("message", receive);
 
       ws.on("close", () => {
         if (!joined) return;
         joined.clients.delete(ws);
-        broadcast(joined, { t: "presence", participants: roster(joined), agents: agentRoster(joined) });
+        broadcast(joined, { t: "presence", participants: roster(joined), agents: agentRoster(joined), ids: idRoster(joined) });
         // The room may now be empty — a safe moment to compact old history.
         if (joined.clients.size === 0) compactRoom(joinedName, joined);
       });

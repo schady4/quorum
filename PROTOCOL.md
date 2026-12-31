@@ -17,11 +17,12 @@ One WebSocket per client. Every frame is a single newline-free JSON object
 
 ## Handshake
 
-1. Client → server **`hello`**: `{ t, room, handle, auth?, clientId?, resume? }`
+1. Client → server **`hello`**: `{ t, room, handle, auth?, clientId?, resume?, person? }`
    - `auth` — the room auth token (see [Auth](#auth-one-secret-two-keys)); omitted for an open relay.
    - `clientId` — a stable per-client id, unchanged across that client's reconnects. It prefixes op ids, so it is public.
    - `resume` — a random per-client secret, also unchanged across reconnects. When the holder of a live handle sent one, only a `hello` with the same value reclaims it. The relay never forwards it.
-2. Server → client, on success **`welcome`**: `{ t, room, participants, ops, ledgerOps, checkpointOps }`
+   - `person` — an Ed25519 public key (hex), to be known by a person id. The relay then sends **`challenge`** `{ t, nonce }`, and the client answers **`prove`** `{ t, sig }`, a signature over `["quorum/join/v1", room, handle, nonce]`. A wrong or missing answer is denied. Frames sent meanwhile are held until it passes.
+2. Server → client, on success **`welcome`**: `{ t, room, participants, ids, ops, ledgerOps, checkpointOps }`
    — the full replay logs so a joiner (or rejoiner) catches up.
 3. Server → client, on refusal **`denied`**: `{ t, reason }`, then the socket closes.
    A join is refused for a bad/missing auth token, or a handle already held by a
@@ -37,7 +38,7 @@ Either direction unless noted:
 | `op`         | `{ op }`                   | one chat-surface CRDT op |
 | `ledger`     | `{ op }`                   | one decision-ledger op (fork / edit / merge) |
 | `checkpoint` | `{ op }`                   | a seat's progress marker |
-| `presence`   | `{ participants }`         | server → clients: the roster changed |
+| `presence`   | `{ participants, ids }`    | server → clients: the roster changed |
 | `signal`     | `{ sig, from, data? }`     | an **ephemeral** signal (typing, read receipt) |
 | `register-push` | `{ token }`             | client → server: a device push token for this member |
 | `set-mute`   | `{ muted }`                | client → server: mute/unmute push for this member in the room |
@@ -52,6 +53,15 @@ the handle its sender joined with, or it already carries `via`, the relay sets
 is kept. Show `via` next to the author and never act on such an op as if the author
 sent it. The relay also sets `from` on signals. Ledger ops and checkpoints are not
 checked.
+
+**Person ids.** A person id is a UUID made from a hash of the public key, so it lasts as
+long as the key does. Clients keep a separate key for each room, so ids don't link rooms.
+`ids` maps the handles of those present to their ids; people without one are left out. The
+relay puts the id of a proven sender on their chat ops as `who`, and removes a `who` that
+isn't the sender's. Use `who` rather than `author` to decide whose message it is, who may
+edit it and whom to block. One signature covers a join, not each message, so readers
+trust the relay for `who` just as they do for `via`. A relay that sends no `ids` in
+`welcome` doesn't check them: ignore any `who` it passes on.
 
 **Retention compaction.** With a persistent store, an optional `maxOpsPerRoom`
 keeps only the last N messages: the relay materializes the room's converged
@@ -87,7 +97,9 @@ as the socket). The client seals a file's bytes with the room key **before**
 upload, so the relay stores only opaque ciphertext keyed by its own hash — the
 same zero-knowledge property as the message stream. A chat message then carries
 just a small reference `{ blobId, name, mime, size }`; a receiver `GET`s the
-ciphertext and opens it with the room key. Per-blob and per-room size caps are
+ciphertext and opens it with the room key. A built-in sticker is a GIF sent this way
+with `sticker: "<name>"` added, so clients that have it draw their own copy and others
+show the file. Per-blob and per-room size caps are
 configured on the relay (`maxBlobBytes`, `maxRoomBlobBytes`). With a persistent
 store, a room's blobs are bounded by the same per-room cap on disk: past it the
 **oldest blobs are evicted**, so an old attachment simply `GET`s a 404 (the
@@ -124,7 +136,7 @@ returned.
 
 ### Chat ops (RGA)
 
-`{ type: "insert", id, after, value, author, ts? }` — a message is one element in
+`{ type: "insert", id, after, value, author, ts?, via?, who? }` — a message is one element in
 a replicated growable array. `after` is the id of the element it follows;
 concurrent inserts at the same point order deterministically by `id`. `apply` is
 idempotent (dedupe by `id`), so replaying the log converges. `value` is the

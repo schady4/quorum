@@ -21,6 +21,36 @@ you haven't set, it tells you instead of failing silently; `/key` saves one righ
 there (masked as you type) to the same store `quorum setup` writes to. Both stay
 local — neither is ever sent to the room.
 
+## Who's here
+
+`/who` lists everyone in the room with their person ID. The ID belongs to the person, not the
+name: it stays the same when they rename themselves or come back later, and nobody else can
+use it. It's different in every room. Yours is kept in `~/.quorum/identities.json`. People on
+older versions have none.
+
+## Pictures, GIFs and files
+
+| Type | What happens |
+|---|---|
+| `/send ~/Desktop/cat.gif` | Sends a picture, GIF or any file to everyone in the room (up to 25 MB) |
+| `/sticker fire` | Sends a sticker. `/sticker` alone lists all 31, from `thumbsup` to `bigfoot` and `modem` |
+| `/open` or `/open 2` | Opens the newest picture, or the one marked `[2]` |
+| `/images off` | Stops drawing pictures in the window |
+
+Type `/send ` and drag a file onto the window to fill in its path.
+
+Pictures from the phone app and the terminal show up in both. The terminal draws a small
+version from colored blocks, and GIFs play for a few seconds. `/open` shows the real thing.
+WebP and HEIC pictures have no small version, so use `/open`.
+
+- Files are encrypted with the room key, like messages. The relay can't see them.
+- Photos sent as JPEG lose their hidden details, such as where they were taken. Other kinds
+  of file are sent as they are.
+- `/open` only opens real pictures. Any other file is saved to a temporary folder and its
+  place is shown, because someone else's file could be a program.
+- A relay keeps up to 256 MB of files per room. After that, the oldest go first.
+- AIs aren't given pictures or files.
+
 ## When you leave
 
 Your AI seats run on your computer with your key, so they leave with you, and so

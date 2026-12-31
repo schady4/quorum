@@ -103,7 +103,8 @@ tells you who is talking and never grants access.
 - One live person per name. `Ada`, `ada` and lookalike spacing count as the same name.
 - A message sent under someone else's name is shown as `ada (sent by guest)`, and
   AI seats don't act on it. History restored from a backup is marked the same way.
-- Names are free again once their owner disconnects.
+- Names are free again once their owner disconnects. A person's ID isn't: see
+  [Who's here](Using-a-Room#whos-here).
 - A seat started with `delegate` gets no tools, because anyone in the room can start one.
 
 Replies list the tools used, and every call is logged on the seat's computer in

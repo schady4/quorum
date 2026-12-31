@@ -4,6 +4,7 @@
 // same causal-tree rule that orders characters — the chat stream is just an RGA
 // whose elements are whole messages instead of single characters.
 
+import { identityFrom, joinProof, type Identity } from "./identity.js";
 import { Emitter } from "./emitter.js";
 import { makeSocket } from "./ws-impl.js";
 import { OPEN, type Socket } from "./socket.js";
@@ -13,6 +14,7 @@ import type { BeliefState } from "../core/dag.js";
 import { decode, encode, type CheckpointOp, type ClientMsg } from "./protocol.js";
 import { roomCrypto, type RoomCrypto } from "./crypto.js";
 import { backend } from "./crypto-impl.js";
+import { blobBaseUrl, getBlob, putBlob } from "./blob.js";
 import type { RoomStore, StoredKind } from "../session/store.js";
 
 /** Progressive history: how many messages to open before the first update, and
@@ -76,6 +78,22 @@ export class RoomClient extends Emitter<RoomClientEvents> {
   participants: string[] = [];
   /** The subset of `participants` that are AI seats, per the relay. */
   agents: string[] = [];
+  /** Handle -> person id, for those here who proved one. */
+  ids: Record<string, string> = {};
+  private me?: Identity;
+  /** This relay checks person ids, so the ones it sends mean something.
+   *  Unknown until its first answer. */
+  private idsChecked: boolean | undefined;
+
+  /** Join as the same person every time. Takes a secret from newIdentitySecret(),
+   *  kept for this room only. Call before connect(). */
+  set identity(secret: string | undefined) {
+    this.me = secret === undefined ? undefined : identityFrom(secret);
+  }
+  /** Your own person id in this room, if you have one. */
+  get personId(): string | undefined {
+    return this.me?.id;
+  }
 
   /** Optional durable store. When set, the client loads persisted frames on
    *  connect, appends every (sealed) frame it sees, and re-seeds the relay with
@@ -263,7 +281,7 @@ export class RoomClient extends Emitter<RoomClientEvents> {
 
     ws.onOpen(() => {
       this.attempt = 0; // a successful connection resets the backoff
-      ws.send(encode({ t: "hello", room: this.room, handle: this.handle, auth: this.crypto.authToken, clientId: this.clientId, resume: this.resume, kind: this.kind }));
+      ws.send(encode({ t: "hello", room: this.room, handle: this.handle, auth: this.crypto.authToken, clientId: this.clientId, resume: this.resume, kind: this.kind, person: this.me?.publicKey }));
       this.startHeartbeat();
       this.emit("open");
     });
@@ -275,9 +293,14 @@ export class RoomClient extends Emitter<RoomClientEvents> {
     ws.onMessage((data: string) => {
       this.sawActivity = true;
       const msg = decode(data);
-      if (msg.t === "welcome") {
+      if (msg.t === "challenge") {
+        if (this.me) ws.send(encode({ t: "prove", sig: this.me.sign(joinProof(this.room, this.handle, msg.nonce)) }));
+      } else if (msg.t === "welcome") {
+        this.idsChecked = msg.ids !== undefined;
+        this.ids = msg.ids ?? {};
         const have = new Set<string>();
-        for (const op of msg.ops) {
+        for (const raw of msg.ops) {
+          const op = this.trusted(raw);
           this.surface.apply(op);
           this.persist("op", op);
           have.add(op.id);
@@ -303,8 +326,9 @@ export class RoomClient extends Emitter<RoomClientEvents> {
         this.emitUpdate();
         this.emit("ledger", this.ledger);
       } else if (msg.t === "op") {
-        this.surface.apply(msg.op);
-        this.persist("op", msg.op);
+        const op = this.trusted(msg.op);
+        this.surface.apply(op);
+        this.persist("op", op);
         this.emitUpdate();
       } else if (msg.t === "ledger") {
         this.applyLedgerLocal(this.decLedger(msg.op));
@@ -317,6 +341,7 @@ export class RoomClient extends Emitter<RoomClientEvents> {
       } else if (msg.t === "presence") {
         this.participants = msg.participants;
         this.agents = msg.agents ?? [];
+        this.ids = msg.ids ?? {};
         this.emit("presence", this.participants);
       } else if (msg.t === "signal") {
         // Ephemeral — surface it and move on; nothing is applied or persisted.
@@ -391,6 +416,13 @@ export class RoomClient extends Emitter<RoomClientEvents> {
     }, delay);
   }
 
+  /** An older relay passes on whatever a sender wrote, so its ids mean nothing. */
+  private trusted(op: Op): Op {
+    if (this.idsChecked || op.type !== "insert" || op.who === undefined) return op;
+    const { who: _claimed, ...rest } = op;
+    return rest;
+  }
+
   /** Whether a message sent now would reach the relay. */
   get connected(): boolean {
     return this.live;
@@ -412,6 +444,7 @@ export class RoomClient extends Emitter<RoomClientEvents> {
       value: this.crypto.enc(text), // ciphertext on the wire and in the surface
       author: this.handle,
       ts: Date.now(),
+      ...(this.me && this.idsChecked !== false ? { who: this.me.id } : {}),
     };
     this.surface.apply(op);
     this.persist("op", op);
@@ -446,6 +479,16 @@ export class RoomClient extends Emitter<RoomClientEvents> {
   }
   private sendMute(): void {
     if (this.muted !== undefined && this.live) this.ws!.send(encode({ t: "set-mute", muted: this.muted }));
+  }
+
+  /** Seal a file and leave it with the relay. Returns the id to share. */
+  putFile(bytes: Uint8Array): Promise<string> {
+    return putBlob(blobBaseUrl(this.url), this.room, this.crypto.encBytes(bytes), this.crypto.authToken || undefined);
+  }
+
+  /** Fetch a file someone left with the relay, and open it. */
+  async getFile(id: string): Promise<Uint8Array> {
+    return this.crypto.decBytes(await getBlob(blobBaseUrl(this.url), this.room, id, this.crypto.authToken || undefined));
   }
 
   /** Replay externally-built frames (e.g. from a saved .qdag bond) onto a room:

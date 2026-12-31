@@ -38,6 +38,8 @@ export interface InsertOp {
    *  backup being restored, or a member using another's name. Never trust the
    *  author of an op that carries it. */
   via?: string;
+  /** The sender's person id, set by the relay once they've proved it. */
+  who?: string;
 }
 
 export interface DeleteOp {
@@ -55,6 +57,7 @@ interface Node {
   deleted: boolean;
   ts?: number;
   via?: string;
+  who?: string;
 }
 
 /** A visible element in sequence order. For the chat stream, one per message. */
@@ -66,6 +69,8 @@ export interface Entry {
   ts?: number;
   /** Who really delivered this, when it wasn't `author`. See InsertOp.via. */
   via?: string;
+  /** The sender's proven person id. See InsertOp.who. */
+  who?: string;
 }
 
 export interface CrdtSurface {
@@ -103,6 +108,7 @@ class Surface implements CrdtSurface {
       deleted: false,
       ts: op.ts,
       via: op.via,
+      who: op.who,
     });
     this.missing.delete(op.id);
     if (op.after !== ROOT && !this.nodes.has(op.after)) this.missing.add(op.after);
@@ -166,7 +172,7 @@ class Surface implements CrdtSurface {
   entries(): Entry[] {
     return this.walk()
       .filter((n) => !n.deleted)
-      .map((n) => ({ id: n.id, value: n.value, author: n.author, ts: n.ts, ...(n.via ? { via: n.via } : {}) }));
+      .map((n) => ({ id: n.id, value: n.value, author: n.author, ts: n.ts, ...(n.via ? { via: n.via } : {}), ...(n.who ? { who: n.who } : {}) }));
   }
 
   visibleIds(): OpId[] {

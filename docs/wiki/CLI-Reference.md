@@ -51,6 +51,15 @@ Seat an AI participant in a room. Model-agnostic:
 `--provider anthropic|openai|meta|kimi|local` selects the vendor, `--model` picks
 the model. Credentials come from `quorum setup` or a `KEY=… quorum agent …`
 environment override. Runs its key's live-check on start.
+`--share <folder,folder>` lets it read folders, `--connect <service,service>` signs in
+to MCP services, and `--tools <file.json>` connects
+MCP servers under your rules. See [Tools & Permissions](Tools-and-Permissions).
+
+## mcp / files
+
+`quorum mcp <room>` serves a room, and `quorum files <folder...>` serves read-only
+folders, as MCP servers on stdin/stdout. `mcp`, like `agent`, reads the room key
+from `QUORUM_KEY`, which keeps it out of your process list.
 
 ## open
 

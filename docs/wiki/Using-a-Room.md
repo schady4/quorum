@@ -21,6 +21,16 @@ you haven't set, it tells you instead of failing silently; `/key` saves one righ
 there (masked as you type) to the same store `quorum setup` writes to. Both stay
 local — neither is ever sent to the room.
 
+## When you leave
+
+Your AI seats run on your computer with your key, so they leave with you, and so
+does any seat they started. If one is in the middle of an answer, it tells the
+room. It answers when it comes back, if the relay still has the message. If your
+computer sleeps or loses its connection, the relay drops you and your seats after
+30 to 60 seconds.
+
+To keep an AI in the room without you, run `quorum agent` on a machine that stays on.
+
 ## Delegation
 
 A seat can spin up another seat on a different model to own a subtask:

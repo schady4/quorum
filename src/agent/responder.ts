@@ -7,6 +7,10 @@ import { route, classifyEffort } from "../router/index.js";
 import { getProvider } from "../providers/index.js";
 import { loadCredentials, missingRequired } from "../config/credentials.js";
 import type { Entry } from "../core/crdt.js";
+import type { ToolGate } from "../mcp/host.js";
+import type { GenerateRequest } from "../providers/types.js";
+import { readChat, withQuote, type ChatLine } from "../core/chat.js";
+import { answerInRoom } from "./toolloop.js";
 
 export type Responder = (entries: Entry[], self: string) => Promise<string>;
 
@@ -24,6 +28,8 @@ export interface ResponderOptions {
   /** Fix the effort tier instead of inferring it from the message. Omit to let
    *  the responder scale effort to the triggering message's apparent difficulty. */
   effort?: "low" | "high";
+  /** MCP tools this seat may use, with the host's rules on them. */
+  tools?: ToolGate;
 }
 
 function defaultSystem(self: string): string {
@@ -35,7 +41,9 @@ function defaultSystem(self: string): string {
   );
 }
 
-/** Build a router-backed responder. The transcript is sent as a single user
+const line = (m: ChatLine): string => `${m.author}${m.via ? ` (sent by ${m.via})` : ""}: ${withQuote(m)}`;
+
+/** Build a router-backed responder. The latest messages are sent as a single user
  *  turn, which keeps the call portable across providers with different
  *  multi-turn/alternation rules. */
 export function createModelResponder(opts: ResponderOptions = {}): Responder {
@@ -43,8 +51,9 @@ export function createModelResponder(opts: ResponderOptions = {}): Responder {
     // Scale model effort to the message we're actually answering: the newest
     // entry that isn't ours. Small talk stays on a fast model; a design or code
     // question earns a stronger one. An explicit opts.effort overrides.
-    const trigger = [...entries].reverse().find((e) => e.author !== self);
-    const effort = opts.effort ?? (trigger ? classifyEffort(trigger.value) : "low");
+    const chat = readChat(entries);
+    const trigger = [...chat].reverse().find((m) => m.author !== self);
+    const effort = opts.effort ?? (trigger ? classifyEffort(trigger.text) : "low");
     // A hard message shifts intent, not just tier: "chat" small talk stays on a
     // fast generalist, while a design/code question routes to a reasoning model.
     const kind = opts.kind ?? (effort === "high" ? "reasoning" : "chat");
@@ -63,25 +72,20 @@ export function createModelResponder(opts: ResponderOptions = {}): Responder {
       throw new Error(`Missing credentials for ${provider.id}: ${missing.join(", ")} (set them as environment variables)`);
     }
 
-    const transcript = entries.map((e) => `${e.author}: ${e.value}`).join("\n");
-    const result = await provider.generate(
-      {
-        model: decision.model,
-        system: opts.system ?? defaultSystem(self),
-        maxTokens: opts.maxTokens ?? 400,
-        messages: [{ role: "user", content: `${transcript}\n\nWrite the next message as ${self}.` }],
-      },
-      creds,
-    );
-    return result.text.trim();
+    const request = (recent: ChatLine[]): GenerateRequest => ({
+      model: decision.model,
+      system: opts.system ?? defaultSystem(self),
+      maxTokens: opts.maxTokens ?? 400,
+      messages: [{ role: "user", content: `${recent.map(line).join("\n")}\n\nWrite the next message as ${self}.` }],
+    });
+    return answerInRoom(provider, creds, { chat, request, tools: opts.tools, toolMaxTokens: opts.maxTokens });
   };
 }
 
 // --- Scoped delegation --------------------------------------------------------
 // A delegated worker is the isolated-context half of Quorum's multi-agent story.
-// A conversational seat (above) reads the whole converged surface — good for
-// staying in the discussion, but it means every seat re-processes the entire
-// room and can get pulled into it. A worker instead answers one assigned subtask
+// A conversational seat (above) follows the latest messages and can look up older
+// ones — good for staying in the discussion, but it can get pulled into it. A worker instead answers one assigned subtask
 // from a *bounded* slice of context and publishes a single result back into the
 // room — the shared coordination + provenance layer — without joining the chat.
 
@@ -143,10 +147,10 @@ export function createDelegateResponder(opts: DelegateResponderOptions = {}): Re
 
     // Background: a bounded tail of the room for reference only — the task is
     // the instruction. Excludes the assignment itself and the worker's own turns.
-    const background = entries
-      .filter((e) => e.id !== assignmentId && e.author !== self)
+    const background = readChat(entries)
+      .filter((m) => m.id !== assignmentId && m.author !== self)
       .slice(-windowN)
-      .map((e) => `${e.author}: ${e.value}`)
+      .map(line)
       .join("\n");
 
     const content = background

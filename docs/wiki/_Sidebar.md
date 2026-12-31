@@ -5,6 +5,7 @@
 - [Getting Started](Getting-Started)
 - [CLI Reference](CLI-Reference)
 - [Using a Room](Using-a-Room)
+- [Tools & Permissions (MCP)](Tools-and-Permissions)
 
 **Run & share**
 - [Hosting & Sharing](Hosting-and-Sharing)

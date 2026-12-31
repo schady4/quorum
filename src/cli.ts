@@ -17,7 +17,9 @@ import { FileRelayStore } from "./relay/store.js";
 import { deriveAuthToken } from "./net/crypto.js";
 import { readManifest, streamFrames } from "./session/qdag.js";
 import { FileRoomStore } from "./session/store.js";
-import type { RoomClient } from "./net/client.js";
+import { RoomClient } from "./net/client.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolHost, ToolRequest } from "./mcp/index.js";
 import { runTui } from "./tui/app.js";
 import { spawnAgent } from "./agent/spawn.js";
 import { createMergeResolver } from "./agent/merge.js";
@@ -52,6 +54,12 @@ Usage:
                                                Join a room (--persist keeps a local encrypted backup)
   ${cmd("quorum agent")} <room> [--as <handle>] [--key <secret>] [--provider <id>] [--model <id>] [--relay <url>]
                                                Seat an AI participant in a room
+      [--share <folder,folder>]                Let it read these folders (read-only)
+      [--connect <service,service>]            Sign in to MCP services; it asks before each use
+      [--tools <file.json>]                    Let it use MCP tools, under your rules
+  ${cmd("quorum mcp")} <room> [--as <handle>] [--relay <url>]
+                                               Room as an MCP server, so any agent can join (key: QUORUM_KEY)
+  ${cmd("quorum files")} <folder> [folder...]            Folders as a read-only MCP server
   ${cmd("quorum invite")} <room> --relay <url> [--key <secret>]
                                                Print copy-paste invites (private + social) to grow a room
   ${cmd("quorum open")} <file.qdag> [--key <secret>] [--relay <url>] [--as <handle>] [--room <name>]
@@ -237,7 +245,7 @@ async function agent(args: string[]): Promise<void> {
   const providerId = flags.provider ?? "anthropic";
   const model = flags.model;
   const relayUrl = flags.relay ?? "ws://localhost:8787";
-  const key = flags.key;
+  const key = flags.key ?? process.env.QUORUM_KEY;
 
   const provider = getProvider(providerId);
   if (!provider) {
@@ -265,11 +273,20 @@ async function agent(args: string[]): Promise<void> {
     preflight.stop(`${style.ok(`✓ ${provider.label} is ready`)}`);
   }
 
+  const tools = flags.share !== undefined || flags.tools !== undefined || flags.connect !== undefined ? await agentTools(flags) : undefined;
+
   // One "thinking…" spinner per seat handle, live for exactly the window
   // between a trigger and its reply — a slow model stays visibly working
   // instead of looking indistinguishable from a stuck one.
   const thinking = new Map<string, Spinner>();
   const paint = colorForHandle(handle);
+  // The spinner redraws its line, which would wipe out a question to the host.
+  if (tools) {
+    tools.onAsk = (asking) => {
+      if (asking) thinking.get(handle)?.stop();
+      else thinking.get(handle)?.start();
+    };
+  }
 
   spawnAgent({
     relayUrl,
@@ -278,6 +295,7 @@ async function agent(args: string[]): Promise<void> {
     key,
     providerId,
     model,
+    tools: tools?.host,
     onThinking: (h) => {
       const s = new Spinner(`${colorForHandle(h)(h)} thinking`);
       thinking.set(h, s);
@@ -295,6 +313,86 @@ async function agent(args: string[]): Promise<void> {
   });
   console.error(`${style.ok("✓")} AI seat ${paint(`"${handle}"`)} joined ${style.bold(room)} via ${providerId}${model ? "/" + model : ""}. Mention @${handle} to talk to it.`);
   console.error(style.dim(`Delegate: "@${handle} delegate <name> using <provider>/<model> to <task>" spins up another seat.`));
+}
+
+/** Connect the tools a seat was given, and show the host what that allows. */
+async function agentTools(flags: Record<string, string>): Promise<{ host: ToolHost; onAsk?: (asking: boolean) => void }> {
+  const { ToolHost, loadToolsConfig, defaultAuditPath, openService, resolveService, openInBrowser } = await import("./mcp/index.js");
+  const out: { host: ToolHost; onAsk?: (asking: boolean) => void } = {
+    host: new ToolHost({
+      approve: async (req) => {
+        out.onAsk?.(true);
+        try {
+          return await askHost(req);
+        } finally {
+          out.onAsk?.(false);
+        }
+      },
+    }),
+  };
+  if (flags.share !== undefined) await out.host.shareFolders(flags.share.split(",").map((f) => f.trim()).filter(Boolean));
+  if (flags.tools !== undefined) await out.host.addConfig(loadToolsConfig(flags.tools));
+  for (const target of (flags.connect ?? "").split(",").map((t) => t.trim()).filter(Boolean)) {
+    const { name, url } = resolveService(target);
+    const transport = await openService(name, url, {
+      onSignIn: (page) => {
+        console.error(`Sign in to ${name} in your browser. If it didn't open, go to:\n  ${page.href}`);
+        openInBrowser(page);
+      },
+    });
+    await out.host.connect(name, transport);
+  }
+  if (flags.share) console.error(style.warn(`Sharing ${flags.share} read-only. Anyone in the room can ask to see what's in it, and what's read goes to the AI provider.`));
+  for (const g of out.host.granted) console.error(`  ${g.permission === "allow" ? style.ok("allow") : style.warn("ask  ")} ${g.server}.${g.tool}`);
+  console.error(style.dim(`Every tool call is logged to ${defaultAuditPath()}`));
+  if (!process.stdin.isTTY && out.host.granted.some((g) => g.permission === "ask")) console.error(style.warn(`No terminal to ask you in, so "ask" tools will be refused.`));
+  return out;
+}
+
+/** Ask the person at this terminal. Anything but a clear yes, in time, is a no. */
+async function askHost(req: ToolRequest): Promise<boolean> {
+  if (!process.stdin.isTTY) return false;
+  const { printable } = await import("./mcp/tools.js");
+  const { createInterface } = await import("node:readline/promises");
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  const asked = Date.now();
+  try {
+    console.error(`\n${style.warn("Allow this?")} ${printable(`${req.server}.${req.tool}`)}\n  ${printable(req.input)}`);
+    const answer = await rl.question(`Type "yes" to allow it once (2 minutes): `, { signal: AbortSignal.timeout(120_000) });
+    // Faster than anyone can read it means it was typed before the question.
+    return answer.trim().toLowerCase() === "yes" && Date.now() - asked > 400;
+  } catch {
+    console.error("\nNo answer, so it was refused.");
+    return false;
+  } finally {
+    rl.close();
+  }
+}
+
+/** Serve an MCP server on stdin/stdout. stdout belongs to the protocol. */
+async function serveStdio(server: McpServer, onEnd: () => void): Promise<void> {
+  const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
+  process.stdin.on("end", () => {
+    onEnd();
+    process.exit(0);
+  });
+  await server.connect(new StdioServerTransport());
+}
+
+async function mcpRoom(args: string[]): Promise<void> {
+  const { positionals, flags } = parse(args);
+  const room = positionals[0];
+  if (!room) throw new Error("Usage: quorum mcp <room> [--as <handle>] [--relay <url>]   (room key: QUORUM_KEY)");
+  const { createRoomServer } = await import("./mcp/index.js");
+  const client = new RoomClient(flags.relay ?? "ws://localhost:8787", room, flags.as ?? "agent", flags.key ?? process.env.QUORUM_KEY, "agent");
+  const server = createRoomServer(client);
+  client.connect();
+  await serveStdio(server, () => client.close());
+}
+
+async function mcpFiles(args: string[]): Promise<void> {
+  const { createFilesServer } = await import("./mcp/index.js");
+  await serveStdio(createFilesServer(parse(args).positionals), () => {});
 }
 
 async function open(args: string[]): Promise<void> {
@@ -411,6 +509,12 @@ async function main(): Promise<void> {
       break;
     case "agent":
       await agent(rest);
+      break;
+    case "mcp":
+      await mcpRoom(rest);
+      break;
+    case "files":
+      await mcpFiles(rest);
       break;
     case "setup":
       await runSetup(rest);

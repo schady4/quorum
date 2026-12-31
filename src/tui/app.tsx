@@ -31,6 +31,7 @@ import { loadStore, saveStore } from "../config/store.js";
 import { sessionFromClient } from "../session/qdag.js";
 import { isLastHuman, savePrompt, saveSessionToDir, reviveHint } from "../session/torchbearer.js";
 import type { RoomStore } from "../session/store.js";
+import type { Approvals, ToolCommands } from "./toolcommands.js";
 
 function colorFor(author: string): (typeof INK_HANDLE_PALETTE)[number] {
   return INK_HANDLE_PALETTE[hueIndex(author, INK_HANDLE_PALETTE.length)];
@@ -126,6 +127,24 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
   // connection on quit, and tracked here (not the room roster) purely to
   // animate a "thinking…" indicator while one is generating a reply.
   const spawnedSeats = useRef<AgentSeat[]>([]);
+  // What my own AIs may use. Loaded on first need, since it pulls in all of MCP.
+  const tools = useRef<Promise<ToolCommands> | null>(null);
+  const approvals = useRef<Approvals | null>(null);
+  const closing = useRef(false);
+  const [, redraw] = useState(0);
+  const [reply, setReply] = useState<Line>(EMPTY); // the answer to an approval, apart from any draft
+  const [panel, setPanel] = useState<string[]>([]);
+  function getTools(): Promise<ToolCommands> {
+    return (tools.current ??= import("./toolcommands.js").then((m) => {
+      const questions = new m.Approvals(() => {
+        setReply(EMPTY);
+        redraw((n) => n + 1);
+      });
+      if (closing.current) questions.close();
+      approvals.current = questions;
+      return new m.ToolCommands({ approve: questions.ask, progress: setPanel });
+    }));
+  }
   const [thinking, setThinking] = useState<Set<string>>(new Set());
   const [spinTick, setSpinTick] = useState(0);
   useEffect(() => {
@@ -251,11 +270,13 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
               setNotice(`${provider.id} needs ${missing.join(", ")} — set it with /key ${provider.id} <value>, then /agent again`);
             } else {
               setNotice(`checking ${provider.label} credentials…`);
-              testProvider(provider, creds).then((check) => {
+              testProvider(provider, creds).then(async (check) => {
                 if (!check.ok) {
                   setNotice(`✗ ${provider.label}: ${check.message} — fix with /key ${provider.id} <value>`);
                   return;
                 }
+                const mine = await getTools();
+                if (closing.current) return;
                 const seat = spawnAgent({
                   relayUrl: client.url,
                   room: client.room,
@@ -263,6 +284,7 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
                   key: client.key,
                   providerId,
                   model,
+                  tools: mine.host,
                   onThinking: (h) => setThinking((s) => new Set(s).add(h)),
                   onReply: (h) =>
                     setThinking((s) => {
@@ -282,8 +304,8 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
                   },
                 });
                 spawnedSeats.current.push(seat);
-                setNotice(`✓ ${handle} joined via ${providerId}${model ? "/" + model : ""} — mention @${handle} to talk to it`);
-              });
+                setNotice(`✓ ${handle} joined via ${providerId}${model ? "/" + model : ""} — mention @${handle} to talk to it · /share <folder> or /connect <service> gives it tools`);
+              }).catch((e) => setNotice(e instanceof Error ? e.message : String(e)));
             }
           }
         }
@@ -307,9 +329,13 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
             setNotice(`saved ${credKey} for ${provider.label} — try /agent <handle> --provider ${provider.id}`);
           }
         }
+      } else if (["connect", "disconnect", "share", "unshare", "tools", "allow", "ask", "never"].includes(cmd)) {
+        getTools()
+          .then((t) => t.run(cmd, args))
+          .then(setPanel, (e) => setPanel([`✗ ${e instanceof Error ? e.message : String(e)}`]));
       } else if (cmd === "help") {
         setNotice(
-          "/fork [names] · /set <branch> <key> <value> · /merge <a> <b> · /agent <handle> [--provider <id>] [--model <id>] · /key <provider> <value>",
+          "/fork [names] · /set <branch> <key> <value> · /merge <a> <b> · /agent <handle> [--provider <id>] [--model <id>] · /key <provider> <value> · your AI's tools: /connect <service> · /share <folder> · /tools · /allow /ask /never <name>.<tool> · /disconnect <name> · /unshare",
         );
       } else {
         setNotice(`unknown command: /${cmd}`);
@@ -322,12 +348,18 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
   // Size the message viewport to whatever rows are left after the fixed chrome
   // (header 3 · conn hint 1 · ledger · scroll hint 1 · message padding 2 ·
   // notice 1 · input 3 · footer 1), then take the visible slice.
-  const viewportRows = Math.max(3, rows - (12 + ledgerHeight(client.ledger)));
+  const question = approvals.current?.text ?? null;
+  const box = question ?? panel;
+  const boxRows = box.reduce((n, l) => n + Math.max(1, Math.ceil(l.length / Math.max(20, (stdout.columns || 80) - 4))), 0);
+  const viewportRows = Math.max(3, rows - (12 + ledgerHeight(client.ledger) + boxRows));
   viewportRef.current = viewportRows;
   const win = windowFor(entries.length, viewportRows, offset);
   const visible = entries.slice(win.start, win.end);
 
   function quit(): void {
+    closing.current = true;
+    approvals.current?.close();
+    void tools.current?.then((t) => t.close());
     for (const seat of spawnedSeats.current) seat.close();
     client.close();
     app.exit();
@@ -370,6 +402,17 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
       return;
     }
 
+    // An AI is waiting for permission. Typing goes to the question, and the
+    // draft message is kept for afterwards.
+    if (question) {
+      if (key.escape) approvals.current?.answer("no");
+      else if (key.return) {
+        if (!approvals.current?.answer(reply.value)) setReply(EMPTY);
+      } else if (key.backspace || key.delete) setReply(backspace);
+      else if (input && !key.ctrl && !key.meta) setReply((l) => insert(l, input));
+      return;
+    }
+
     // Scroll the message history.
     if (key.pageUp) return setOffset((o) => clampOffset(entries.length, viewportRows, o + Math.max(1, viewportRows - 1)));
     if (key.pageDown) return setOffset((o) => clampOffset(entries.length, viewportRows, o - Math.max(1, viewportRows - 1)));
@@ -377,6 +420,7 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
     if (key.return) {
       const text = line.value.trim();
       if (text) {
+        setPanel([]);
         const willAdd = history[history.length - 1] !== text;
         if (text.startsWith("/")) runCommand(text);
         else client.send(text);
@@ -474,6 +518,7 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
           visible.map((e) => (
             <Text key={e.id}>
               <Text color={colorFor(e.author)}>{e.author}</Text>
+              {e.via ? <Text dimColor> (sent by {e.via})</Text> : null}
               <Text color="gray"> │ </Text>
               {e.value}
             </Text>
@@ -483,11 +528,25 @@ function App({ client, resolver }: { client: RoomClient; resolver?: MergeResolve
 
       {/* one fixed line, blank when there's no notice */}
       <Text color="yellow">{notice || " "}</Text>
-      <Box borderStyle="round" borderColor={confirming ? "yellow" : status === "denied" ? "red" : "gray"} paddingX={1}>
+      {box.length > 0 && (
+        <Box flexDirection="column" paddingX={1}>
+          {box.map((l, i) => (
+            <Text key={i} color={question ? "yellow" : "gray"} wrap="hard">
+              {l}
+            </Text>
+          ))}
+        </Box>
+      )}
+      <Box borderStyle="round" borderColor={confirming || question ? "yellow" : status === "denied" ? "red" : "gray"} paddingX={1}>
         {confirming ? (
           <Text color="yellow">{savePrompt()}</Text>
         ) : status === "denied" ? (
           <Text color="gray">room denied — nothing typed here can send · esc to quit</Text>
+        ) : question ? (
+          <Text color="yellow">
+            allow it? ▸ {reply.value}
+            <Text inverse> </Text>
+          </Text>
         ) : (
           <>
             <Text color={colorFor(client.handle)}>{client.handle} ▸ </Text>

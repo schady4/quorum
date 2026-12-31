@@ -12,6 +12,7 @@ import { Ledger, type LedgerOp, type MergeResolver } from "../core/ledger.js";
 import type { BeliefState } from "../core/dag.js";
 import { decode, encode, type CheckpointOp, type ClientMsg } from "./protocol.js";
 import { roomCrypto, type RoomCrypto } from "./crypto.js";
+import { backend } from "./crypto-impl.js";
 import type { RoomStore, StoredKind } from "../session/store.js";
 
 /** Progressive history: how many messages to open before the first update, and
@@ -25,6 +26,16 @@ let _seq = 0;
 /** A process-unique site id, so op ids never collide across clients. */
 function newClientId(): string {
   return `${Date.now().toString(36)}-${(_seq++).toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+/** The reconnect secret. A platform without secure randomness goes without one,
+ *  and the relay falls back to matching the client id. */
+function newResumeSecret(): string | undefined {
+  try {
+    return Array.from(backend.randomBytes(16), (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return undefined;
+  }
 }
 
 export interface RoomClientEvents {
@@ -46,6 +57,7 @@ export interface RoomClientEvents {
 
 export class RoomClient extends Emitter<RoomClientEvents> {
   readonly clientId = newClientId();
+  private readonly resume = newResumeSecret();
   private surface: CrdtSurface = createSurface();
   readonly ledger = new Ledger();
   /** Decrypted ledger ops in apply order — the replayable decision-DAG history,
@@ -251,7 +263,7 @@ export class RoomClient extends Emitter<RoomClientEvents> {
 
     ws.onOpen(() => {
       this.attempt = 0; // a successful connection resets the backoff
-      ws.send(encode({ t: "hello", room: this.room, handle: this.handle, auth: this.crypto.authToken, clientId: this.clientId, kind: this.kind }));
+      ws.send(encode({ t: "hello", room: this.room, handle: this.handle, auth: this.crypto.authToken, clientId: this.clientId, resume: this.resume, kind: this.kind }));
       this.startHeartbeat();
       this.emit("open");
     });
@@ -377,6 +389,11 @@ export class RoomClient extends Emitter<RoomClientEvents> {
       this.reconnectTimer = null;
       if (!this.closing) this.open();
     }, delay);
+  }
+
+  /** Whether a message sent now would reach the relay. */
+  get connected(): boolean {
+    return this.live;
   }
 
   /** True only while the socket is open and ready to transmit. */

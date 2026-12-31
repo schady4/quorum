@@ -34,6 +34,10 @@ export interface InsertOp {
   /** Wall-clock time the author created the op (epoch ms). Display-only —
    *  ordering is the causal tree, not the clock. Optional for back-compat. */
   ts?: number;
+  /** Set by the relay when someone other than `author` delivered this op: a
+   *  backup being restored, or a member using another's name. Never trust the
+   *  author of an op that carries it. */
+  via?: string;
 }
 
 export interface DeleteOp {
@@ -50,6 +54,7 @@ interface Node {
   author: string;
   deleted: boolean;
   ts?: number;
+  via?: string;
 }
 
 /** A visible element in sequence order. For the chat stream, one per message. */
@@ -59,6 +64,8 @@ export interface Entry {
   author: string;
   /** Author's wall-clock time (epoch ms), when the op carried one. */
   ts?: number;
+  /** Who really delivered this, when it wasn't `author`. See InsertOp.via. */
+  via?: string;
 }
 
 export interface CrdtSurface {
@@ -95,6 +102,7 @@ class Surface implements CrdtSurface {
       author: op.author,
       deleted: false,
       ts: op.ts,
+      via: op.via,
     });
     this.missing.delete(op.id);
     if (op.after !== ROOT && !this.nodes.has(op.after)) this.missing.add(op.after);
@@ -158,7 +166,7 @@ class Surface implements CrdtSurface {
   entries(): Entry[] {
     return this.walk()
       .filter((n) => !n.deleted)
-      .map((n) => ({ id: n.id, value: n.value, author: n.author, ts: n.ts }));
+      .map((n) => ({ id: n.id, value: n.value, author: n.author, ts: n.ts, ...(n.via ? { via: n.via } : {}) }));
   }
 
   visibleIds(): OpId[] {
